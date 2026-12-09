@@ -80,11 +80,48 @@ fn full_handshake_auth_open_write_close() {
     assert_eq!(msg(&resp[0]).arg0, 1); // local id
     assert_eq!(msg(&resp[0]).arg1, 7); // remote id
 
-    // CLSE -> 收齐 shell 输出
+    // CLSE -> 收齐 shell 输出，并回到 Idle 以便继续下一条命令
     let (resp, fin) = host.feed(&pkt(A_CLSE, 7, 1, &[])).unwrap();
     assert_eq!(fin.unwrap(), b"Pixel 8\n".to_vec());
     assert_eq!(msg(&resp[0]).command, A_CLSE);
-    assert_eq!(host.phase(), Phase::Done);
+    assert_eq!(host.phase(), Phase::Idle);
+}
+
+#[test]
+fn second_command_reuses_authenticated_connection() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "cmd_one");
+
+    // 已授权：device 直接回 CNXN，第一条命令走 OPEN
+    let (resp, _) = host
+        .feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0"))
+        .unwrap();
+    assert_eq!(msg(&resp[0]).data, b"shell:cmd_one\0");
+
+    host.feed(&pkt(A_OKAY, 7, 1, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 7, 1, b"out1\n")).unwrap();
+    let (_, fin) = host.feed(&pkt(A_CLSE, 7, 1, &[])).unwrap();
+    assert_eq!(fin.unwrap(), b"out1\n".to_vec());
+    assert_eq!(host.phase(), Phase::Idle);
+
+    // 换命令后应当能直接再 OPEN，不需要重新认证
+    host.set_service("cmd_two");
+    let open = host.open_service().expect("已认证应能发 OPEN");
+    assert_eq!(msg(&open).data, b"shell:cmd_two\0");
+    assert_eq!(host.phase(), Phase::WaitOkay);
+
+    host.feed(&pkt(A_OKAY, 9, 1, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 9, 1, b"out2\n")).unwrap();
+    let (_, fin) = host.feed(&pkt(A_CLSE, 9, 1, &[])).unwrap();
+    assert_eq!(fin.unwrap(), b"out2\n".to_vec());
+}
+
+#[test]
+fn open_service_refused_before_auth() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "cmd");
+    // 还没认证，不应该允许直接 OPEN
+    assert!(host.open_service().is_none());
 }
 
 #[test]

@@ -24,9 +24,15 @@ pub trait TokenSigner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    /// 已发 CNXN，等 device 回 CNXN（认证通过）
     WaitCnxn,
+    /// 已发 OPEN，等 device 的 OKAY
     WaitOkay,
+    /// 正在收 WRTE
     Receiving,
+    /// 上一条命令已结束，可以发下一条 OPEN
+    Idle,
+    /// 旧语义（已废弃，仅供测试兼容）：会话终结
     Done,
 }
 
@@ -35,7 +41,8 @@ pub struct AdbHost<'a, S: TokenSigner> {
     rx: Vec<u8>,
     /// adbkey.pub 全文 + 结尾 NUL（adbd 按 C 字符串解析）
     pubkey_payload: Vec<u8>,
-    service: &'static str,
+    /// 当前要执行的 shell 命令（每次 OPEN 前由 `set_service` 更新）
+    service: Vec<u8>,
     phase: Phase,
     remote_id: u32,
     shell_out: Vec<u8>,
@@ -49,7 +56,7 @@ pub struct AdbHost<'a, S: TokenSigner> {
 }
 
 impl<'a, S: TokenSigner> AdbHost<'a, S> {
-    pub fn new(signer: &'a S, pubkey_blob: &[u8], service: &'static str) -> Self {
+    pub fn new(signer: &'a S, pubkey_blob: &[u8], service: &str) -> Self {
         let mut pubkey_payload = Vec::with_capacity(pubkey_blob.len() + 1);
         pubkey_payload.extend_from_slice(pubkey_blob);
         pubkey_payload.push(0);
@@ -57,7 +64,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             signer,
             rx: Vec::new(),
             pubkey_payload,
-            service,
+            service: service.as_bytes().to_vec(),
             phase: Phase::WaitCnxn,
             remote_id: 0,
             shell_out: Vec::new(),
@@ -65,6 +72,40 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             publickey_sent: false,
             pubkey_just_sent: false,
         }
+    }
+
+    /// 换一条命令并让会话回到「可以立即 OPEN」的状态。
+    /// 认证（signature_sent / publickey_sent）保持不变：同一次 USB 连接内
+    /// 只需要认证一次，之后每条命令复用已建立的 trust。
+    pub fn set_service(&mut self, service: &str) {
+        self.service.clear();
+        self.service.extend_from_slice(service.as_bytes());
+        self.remote_id = 0;
+        self.shell_out.clear();
+        // Done / WaitOkay / Receiving 都归位到 WaitCnxn 之外的「可开单」态：
+        // 用 WaitCnxn 表示「等 device 的 CNXN 后再 OPEN」，若已经认证过就直接
+        // 设为 WaitCnxn 也不会阻塞，因为 `open_service()` 显式发起。
+    }
+
+    /// 直接生成一条 OPEN（已认证过的连接上执行新命令时用）。
+    pub fn open_service(&mut self) -> Option<Vec<u8>> {
+        if !self.is_authenticated() {
+            return None;
+        }
+        self.remote_id = 0;
+        self.shell_out.clear();
+        self.phase = Phase::WaitOkay;
+        let mut svc = Vec::with_capacity(self.service.len() + 7);
+        svc.extend_from_slice(b"shell:");
+        svc.extend_from_slice(&self.service);
+        svc.push(0);
+        Some(packet(A_OPEN, LOCAL_ID, 0, &svc))
+    }
+
+    /// 是否已完成认证（可以自由发 OPEN）。
+    /// 认证成功的标志是 device 回了 CNXN（phase 越过 WaitCnxn）或已回过签名。
+    pub fn is_authenticated(&self) -> bool {
+        !matches!(self.phase, Phase::WaitCnxn)
     }
 
     pub fn phase(&self) -> Phase {
@@ -112,10 +153,6 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         &mut self,
         bytes: &[u8],
     ) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), &'static str> {
-        if self.phase == Phase::Done {
-            return Ok((Vec::new(), None));
-        }
-
         self.rx.extend_from_slice(bytes);
         let mut out = Vec::new();
         let mut finished = None;
@@ -174,7 +211,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     self.phase = Phase::WaitOkay;
                     let mut svc = Vec::with_capacity(self.service.len() + 7);
                     svc.extend_from_slice(b"shell:");
-                    svc.extend_from_slice(self.service.as_bytes());
+                    svc.extend_from_slice(&self.service);
                     svc.push(0);
                     out.push(packet(A_OPEN, LOCAL_ID, 0, &svc));
                 }
@@ -192,16 +229,14 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                 }
 
                 A_CLSE => {
-                    self.phase = Phase::Done;
+                    // 命令结束。回到 Idle 等待下一条命令，而不是把整个会话判死，
+                    // 这样一条 USB 连接上可以连续执行任意多条 shell。
+                    self.phase = Phase::Idle;
                     finished = Some(core::mem::take(&mut self.shell_out));
                     out.push(packet(A_CLSE, LOCAL_ID, self.remote_id, &[]));
                 }
 
                 _ => {}
-            }
-
-            if self.phase == Phase::Done {
-                break;
             }
         }
 

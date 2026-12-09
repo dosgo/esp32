@@ -38,6 +38,8 @@ const FEAT_C_PORT_CONNECTION: u8 = 16;
 const ST_CONNECTION: u32 = 1 << 0;
 const ST_ENABLE: u32 = 1 << 1;
 const ST_RESET: u32 = 1 << 4;
+/// 复位完成变更位（仅在注释中引用，留作参考）
+#[allow(dead_code)]
 const ST_C_RESET: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default)]

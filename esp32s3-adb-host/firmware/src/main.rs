@@ -1,9 +1,13 @@
 //! ESP32-S3 自己当 ADB host：直连安卓手机，完成 CNXN + RSA 认证，
-//! 执行一条 `shell:` 命令并把结果打印到 UART0。
+//! 通过 **手机热点 + 网页** 远程执行任意 `shell:` 命令。
 //!
 //! 与 `esp32s3-adb-proxy` 的区别：那个项目只做 USB bulk <-> TCP 转发，
-//! ADB 协议由 PC 上的 adb 客户端跑；本固件在板子上跑完整 ADB host 协议，
-//! 不需要 PC、不需要 WiFi、不需要 TCP。
+//! ADB 协议由 PC 上的 adb 客户端跑；本固件在板子上跑完整 ADB host 协议。
+//!
+//! 工作方式：
+//!   1. 板子起一个 WiFi AP（默认 SSID `adb-host` / 密码 `12345678`）
+//!   2. 手机或电脑连上这个热点，浏览器打开 http://192.168.4.1
+//!   3. 在网页里输入 adb shell 命令，板子通过 USB OTG 发给手机并回显结果
 //!
 //! 硬件 / 接线：
 //!   - 板载「USB / OTG」Type-C 口的 D+/D- 就是 GPIO20/19，直接可用
@@ -11,8 +15,7 @@
 //!     或直接用带外部供电的 USB Hub；Hub 下游由固件自动遍历
 //!   - 手机侧 VBUS 必须有外部 5V（hub 供电口即可），且与开发板共地
 //!   - 开发板用「UART / COM」那个口插 PC 供电 + 烧录 + 看日志
-//!   - host 模式占用 GPIO19/20，USB-Serial-JTAG 会消失（COM5 之类），
-//!     所以日志固定走 UART0 -> CH343 -> COM6
+//!   - host 模式占用 GPIO19/20，USB-Serial-JTAG 会消失，日志走 UART0 -> CH343
 //!
 //! 首次连接：手机会弹「允许 USB 调试吗」，勾选「一律允许」并确定。
 //! 之后 adbd 记住这把专用 key，重启也不用再点。
@@ -23,10 +26,14 @@
 extern crate alloc;
 
 mod adbkey;
+mod bridge;
 mod enumerate;
+mod net;
 mod usb_host;
+mod web;
 
 use alloc::{vec, vec::Vec};
+use embassy_net::{Config as NetConfig, Runner, Stack, StackResources};
 use embassy_time::{Duration, Timer};
 use embassy_usb_driver::{
     Direction, EndpointAddress, EndpointInfo, EndpointType,
@@ -38,16 +45,32 @@ use esp_bootloader_esp_idf::esp_app_desc;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
+use esp_radio::wifi::ap::AccessPointConfig;
+use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, ControllerConfig};
 
 esp_app_desc!();
 
+macro_rules! mk_static {
+    ($t:ty, $val:expr) => {{
+        static STATIC_CELL: static_cell::StaticCell<$t> = static_cell::StaticCell::new();
+        #[deny(unused_attributes)]
+        let x = STATIC_CELL.uninit().write($val);
+        x
+    }};
+}
+
 // ---------------------------------------------------------------------------
-// 要改的只有这两项
+// 要改的只有这几项
 // ---------------------------------------------------------------------------
-/// 连接成功后对手机执行的 shell 命令
-const SHELL_COMMAND: &str = "getprop ro.product.model";
+/// 板子起的 WiFi 热点名
+const WIFI_SSID: &str = "adb-host";
+/// 热点密码（至少 8 位，WPA2）
+const WIFI_PASS: &str = "12345678";
+/// 认证通过后先跑一条命令，顺便验证链路（留空则跳过）
+const BOOT_COMMAND: &str = "getprop ro.product.model";
 
 /// true = 用 GPIO4 驱动 P-MOS 开 VBUS；false = 外部 5V 常供（推荐）
 const VBUS_SWITCHED: bool = false;
@@ -65,8 +88,11 @@ impl adb_wire::session::TokenSigner for adbkey::AdbKey {
 }
 
 #[esp_rtos::main]
-async fn main(_spawner: embassy_executor::Spawner) -> ! {
-    // RSA-2048 签名需要堆；S3 内部 RAM 512KB，200KB 足够
+async fn main(spawner: embassy_executor::Spawner) -> ! {
+    // RSA-2048 签名 + WiFi 驱动 + 协议栈缓冲 + HTTP 收发，全都要堆。
+    // 注意：S3 内部只有 512KB SRAM，WiFi 静态缓冲吃掉一大块后，堆给到
+    // 300KB 会直接链接失败（stack.x location counter backwards）。
+    // 200KB 是实测能同时扛住「WiFi AP + USB host + RSA 签名 + HTTP」的值。
     esp_alloc::heap_allocator!(size: 200 * 1024);
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -85,8 +111,68 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         peripherals.GPIO19,
     );
 
-    println!("=== ESP32-S3 ADB host (UART0 / COM6) ===");
+    println!("=== ESP32-S3 ADB host + Web 控制台 ===");
 
+    // ---------- WiFi AP + 网络栈 ----------
+    // USB OTG 用 GPIO19/20，WiFi 走射频，两者不冲突。
+    let ap_config = AccessPointConfig::default()
+        .with_ssid(alloc::string::String::from(WIFI_SSID))
+        .with_password(alloc::string::String::from(WIFI_PASS))
+        .with_channel(6)
+        .with_auth_method(AuthenticationMethod::Wpa2Personal)
+        .with_max_connections(4);
+
+    let radio_cfg = ControllerConfig::default().with_initial_config(WifiConfig::AccessPoint(ap_config));
+    let (controller, interfaces) = match esp_radio::wifi::new(peripherals.WIFI, radio_cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[wifi] 初始化失败：{:?}", e);
+            loop {
+                Timer::after(Duration::from_secs(1)).await;
+            }
+        }
+    };
+
+    let rng = Rng::new();
+    let seed = ((rng.random() as u64) << 32) | rng.random() as u64;
+
+    let net_config = NetConfig::ipv4_static(embassy_net::StaticConfigV4 {
+        address: embassy_net::Ipv4Cidr::new(net::GW_IP, net::GW_PREFIX),
+        gateway: None,
+        dns_servers: heapless::Vec::new(),
+    });
+
+    let (stack, runner) = embassy_net::new(
+        interfaces.access_point,
+        net_config,
+        mk_static!(StackResources<6>, StackResources::<6>::new()),
+        seed,
+    );
+
+    println!("[wifi] AP 已启动: SSID={} 密码={}", WIFI_SSID, WIFI_PASS);
+    println!("[wifi] 浏览器打开 http://{}", net::GW_IP);
+
+    // 打开 AP 相关事件，这样串口能看到「有没有设备连上来」，
+    // 排查「搜不到热点 / 连上没反应」时全靠这些日志。
+    {
+        use esp_radio::wifi::event::{enable_wifi_events, WifiEvent};
+        enable_wifi_events(
+            WifiEvent::AccessPointStart
+                | WifiEvent::AccessPointStop
+                | WifiEvent::AccessPointStationConnected
+                | WifiEvent::AccessPointStationDisconnected,
+        );
+    }
+
+    // controller 必须一直活着，否则 WiFi 会停（参考 esp32s3-fou-ap 的做法：
+    // 把 controller 交给常驻任务持有）。这里用一个只等待的任务钉住它。
+    spawner.spawn(wifi_hold_task(controller).expect("spawn wifi_hold"));
+    spawner.spawn(net_task(runner).expect("spawn net_task"));
+    spawner.spawn(dhcp_task(stack).expect("spawn dhcp"));
+    spawner.spawn(web::web_task(stack).expect("spawn http"));
+    spawner.spawn(net_monitor_task(stack).expect("spawn net_monitor"));
+
+    // ---------- ADB host ----------
     let key = match adbkey::AdbKey::from_der(include_bytes!("../keys/adbkey.der")) {
         Ok(k) => k,
         Err(e) => {
@@ -218,6 +304,38 @@ macro_rules! send_adb_packet {
     }};
 }
 
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, esp_radio::wifi::Interface<'static>>) {
+    runner.run().await
+}
+
+/// 周期打印网络状态：确认 AP 拿到地址、链路是否 up。
+#[embassy_executor::task]
+async fn net_monitor_task(stack: Stack<'static>) {
+    loop {
+        Timer::after(Duration::from_secs(10)).await;
+        let ip = match stack.config_v4() {
+            Some(c) => alloc::format!("{}", c.address),
+            None => alloc::string::String::from("(未配置)"),
+        };
+        println!("[net] link_up={} ip={}", stack.is_link_up(), ip);
+    }
+}
+
+/// WiFi controller 必须一直被持有，drop 掉会让射频停掉、AP 静默消失。
+/// 这个任务什么都不做，只负责把它钉住。
+#[embassy_executor::task]
+async fn wifi_hold_task(_controller: esp_radio::wifi::WifiController<'static>) {
+    loop {
+        Timer::after(Duration::from_secs(3600)).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn dhcp_task(stack: Stack<'static>) {
+    net::run(stack).await
+}
+
 /// 建 bulk 管道 -> 跑一次完整 ADB 会话 -> 打印 shell 结果
 async fn run(
     alloc: &impl UsbHostAllocator<'static>,
@@ -255,10 +373,11 @@ async fn run(
         addr_in, addr_out
     );
 
+    // 初始命令用 BOOT_COMMAND（仅用于握手后自检），之后每条命令都从队列取。
     let mut session = adb_wire::session::AdbHost::new(
         key,
         include_bytes!("../keys/adbkey.pub"),
-        SHELL_COMMAND,
+        BOOT_COMMAND,
     );
     // 自检：确认内嵌公钥完整（总长与首字节），排查编译期内容异常。
     {
@@ -275,6 +394,8 @@ async fn run(
     // 手机要生成 RSA token、弹「允许 USB 调试」授权框，期间 bulk IN 会连续 NAK。
     // 单次 IN 超时不是致命错误，必须持续重试，否则握手会在授权前就退出。
     let mut in_retry: u32 = 0;
+    // 当前正在执行的命令名，仅用于日志
+    let mut cur_cmd = alloc::string::String::from(BOOT_COMMAND);
 
     loop {
         // AOSP UsbConnection::Write 分两段：先 24 字节 amessage，再 payload。
@@ -381,14 +502,48 @@ async fn run(
         }
         tx.extend(responses);
 
+        // 第一次认证通过（手机会回 CNXN），把 READY 打开让 Web 端可发命令。
+        if !bridge::is_ready() && session.is_authenticated() {
+            bridge::set_ready(true);
+            println!("[adb] 认证完成，Web 控制台可用");
+        }
+
         if let Some(output) = finished {
             let text = core::str::from_utf8(&output).unwrap_or("<非 UTF-8 输出>");
-            println!("[adb] shell `{}` -> {}", SHELL_COMMAND, text.trim());
-            // 把最后一批响应（OKAY / CLSE）发出去再收工
+            let shown = if text.is_empty() { "(无输出)" } else { text };
+            println!("[adb] {} -> {}", cur_cmd, shown.trim());
+
+            // 把最后一批响应（OKAY / CLSE）发出去
             for pkt in tx.drain(..) {
                 send_adb_packet!(out_pipe, pkt, mps_out as usize);
             }
-            return Ok(());
+
+            // 结果回给 Web（超长截断，避免占满 RAM）
+            let mut res: bridge::Result = heapless::String::new();
+            let _ = res.push_str(shown);
+            let _ = bridge::RES_CH.try_send(res);
+
+            // 取下一条命令。队列空时等一会儿（期间让出 CPU），
+            // 但不要无限等：太久没命令就让会话自然结束、由外层重新枚举更干净。
+            let next = match embassy_time::with_timeout(
+                Duration::from_secs(120),
+                bridge::CMD_CH.receive(),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    println!("[adb] 120 秒无新命令，结束会话");
+                    return Ok(());
+                }
+            };
+
+            cur_cmd.clear();
+            let _ = cur_cmd.push_str(next.as_str());
+            session.set_service(cur_cmd.as_str());
+            if let Some(open) = session.open_service() {
+                send_adb_packet!(out_pipe, open, mps_out as usize);
+            }
         }
     }
 }

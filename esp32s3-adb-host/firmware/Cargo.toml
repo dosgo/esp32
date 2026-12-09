@@ -17,15 +17,30 @@ adb-wire = { path = "../adb-wire" }
 
 critical-section = "1.2.0"
 embassy-executor = { version = "0.10.0", features = ["executor-thread"] }
+embassy-futures = "0.1.2"
+# WiFi AP 起来之后需要一个网络栈来跑 DHCP + HTTP
+embassy-net = { version = "0.9.1", features = [
+    "proto-ipv4",
+    "medium-ethernet",
+    "tcp",
+    "udp",
+    "auto-icmp-echo-reply",
+] }
+embassy-net-driver = "0.2.0"
+embassy-sync = "0.8.0"
 embassy-time = { version = "0.5.1", features = ["generic-queue-8"] }
+embedded-io-async = "0.7"
 embassy-usb-driver = "0.2.2"
 embassy-usb-synopsys-otg = { version = "0.4.0", features = ["host"] }
 esp-alloc = "0.10.0"
 esp-backtrace = { version = "0.19.0", features = ["esp32s3", "panic-handler", "println"] }
 esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32s3"] }
 esp-hal = { version = "1.1.2", features = ["esp32s3", "unstable"] }
+esp-hal-dhcp-server = "0.4.3"
+edge-dhcp = { version = "0.8.0", default-features = false }
+heapless = "0.9.3"
 esp-println = { version = "0.17.0", default-features = false, features = ["esp32s3", "uart"] }
-esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi"] }
+esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["esp32s3", "embassy", "esp-radio"] }
 static_cell = "2.1.1"
 

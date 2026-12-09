@@ -1,26 +1,42 @@
 # esp32s3-adb-host
 
-让 **ESP32-S3 自己当 ADB host**：通过 USB OTG 直连安卓手机，在板子上跑完整的
-ADB host 协议（CNXN → RSA 认证 → `shell:`），不依赖 PC 上的 `adb`，也不走 WiFi。
+让 **ESP32-S3 自己当 ADB host**：USB OTG 直连安卓手机，在板子上跑完整的 ADB host
+协议（CNXN → RSA 认证 → `shell:`），并通过 **自带 WiFi 热点 + 网页控制台**远程执行命令。
+全程不经过 PC 上的 `adb`。
 
 与 `esp32s3-adb-proxy` 的区别：那个项目只做 USB bulk ↔ TCP 转发，ADB 协议由 PC 跑；
 本项目在 MCU 上自己完成握手与认证。
 
+## 怎么用
+
+1. 板子上电，手机接在板子的 USB（OTG）口上
+2. 手机/电脑连热点：**SSID `adb-host`，密码 `12345678`**
+3. 浏览器打开 **http://192.168.4.1**
+4. 输入 `adb shell` 命令，回车执行；页面还带了型号/分辨率/电量等快捷按钮
+
+首次连接手机会弹「允许 USB 调试吗」，勾选「一律允许」；之后免弹窗。
+
 ## 实际效果
 
 ```
+=== ESP32-S3 ADB host + Web 控制台 ===
+[wifi] AP 已启动: SSID=adb-host 密码=12345678
+[wifi] 浏览器打开 http://192.168.4.1
+[net] link_up=true ip=192.168.4.1/24
+[usb] OTG host 已启动，等待手机插入
+
 [adb] -> CNXN 28 字节
 [adb] <- AUTH 24 字节            ← 手机要求认证
 [adb] <- TOKEN 20 字节           ← 20 字节挑战
-[sig]  token=...                 ← 本地 RSA-SHA1 签名
+[sig]  token=...
 [adb] -> AUTH 256 字节（4 包）   ← 回签名
 [adb] <- CNXN 24 字节            ← 手机认了这把 key
 [adb] -> OPEN data=31 字节       ← shell:getprop ro.product.model
 [adb] <- OKAY → WRTE → CLSE
-[adb] shell `getprop ro.product.model` -> 22041211AC
+[adb] getprop ro.product.model -> 22041211AC
 ```
 
-手机型号 **22041211AC**（Redmi）由板子通过 USB 直接读出，全程无 PC 参与。
+手机型号 **22041211AC**（Redmi）由板子通过 USB 直接读出。
 
 ## 结构
 
@@ -28,15 +44,30 @@ ADB host 协议（CNXN → RSA 认证 → `shell:`），不依赖 PC 上的 `adb
 adb-wire/     纯 no_std 协议层（可在 PC 上跑单测）
   src/lib.rs      报文编解码、AOSP 常量、checksum/magic
   src/session.rs  host 侧状态机：CNXN → AUTH → OPEN → WRTE → CLSE
-  tests/          16 个测试：报文布局、完整握手模拟、内嵌私钥验签
+                  支持一条连接上连续执行多条命令（set_service/open_service）
+  tests/          17 个测试：报文布局、完整握手、连续命令、内嵌私钥验签
 
 firmware/     ESP32-S3 固件（no_std / esp-hal + embassy）
-  src/main.rs      主流程、ADB 包收发、认证状态推进
+  src/main.rs      主流程、ADB 包收发、认证状态推进、WiFi 初始化
   src/enumerate.rs USB 枚举 + 描述符解析 + **USB Hub 端口遍历**
   src/usb_host.rs  OTG Host 模式初始化（DWC2 寄存器 / 角色信号）
   src/adbkey.rs    RSA-2048 / SHA-1 PKCS#1 v1.5 签名
+  src/net.rs       WiFi AP + DHCP 服务器
+  src/web.rs       手写 HTTP/1.1 服务（/ /status /adb）
+  src/bridge.rs    Web ↔ ADB 的命令/结果队列
+  src/index.html   控制台页面（内嵌进固件）
   keys/            专用 adb 密钥（私钥不入库，仅提交公钥）
 ```
+
+## Web 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 控制台页面 |
+| GET | `/status` | `{"ready":bool,"count":n,"error":n}` |
+| POST | `/adb` | body 即 shell 命令，直接返回执行结果（text/plain） |
+
+`503` = 手机未连接或未授权；`504` = 命令超时（20 秒）；`429` = 队列满。
 
 ## 硬件接线
 
@@ -119,10 +150,30 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
   手机插上去会被当成 host；必须用 USB-A 母座或带供电 hub 隔断
 - **VBUS 只进不出**，手机侧必须外部供电
 
+## WiFi / Web 相关的坑
+
+1. **`WifiController` 必须一直活着**。`esp_radio::wifi::new()` 返回的 controller
+   一旦被 drop，射频就停、AP 静默消失（表现为串口说"AP 已启动"但搜不到热点）。
+   这里用一个只等待的常驻任务 `wifi_hold_task` 把它钉住。
+2. **DHCP 回包必须显式指定源地址**。把 socket 绑在 `0.0.0.0:67` 时 smoltcp 会拿
+   绑定地址当源地址，OFFER 的源 IP 变成 `0.0.0.0`，客户端内核当 martian 包丢弃，
+   现象是「搜得到 AP、一直转圈连不上」，而抓包看 OFFER 明明发出去了。
+   做法：`UdpMetadata.local_address = Some(192.168.4.1)`。
+3. **DHCP 回包要 pad 到 300 字节并写全常用 option**（message type / server id /
+   lease / subnet / router / dns / broadcast）。手机对缺 subnet mask 的短包静默丢弃。
+4. **堆内存不能给太大**。WiFi 静态缓冲吃掉一大块 SRAM 后，`heap_allocator!` 给到
+   300KB 会直接链接失败（`stack.x: cannot move location counter backwards`）。
+   200KB 是实测能同时扛住「WiFi AP + USB host + RSA 签名 + HTTP」的值。
+5. `esp_radio::wifi::event` 需要 `esp-radio` 的 `unstable` feature 才能用。
+
 ## 已知限制
 
 - 手机反复复位后 adbd 会短暂不稳（`SET_CONFIGURATION` / 描述符读取失败），
   重试几轮或拔插一次可恢复
 - `fifo_depth_words` 不能调大：改 1024 会导致枚举阶段直接卡死，
   这块板实测只有 256 可用
-- 目前只跑单条 `shell:` 命令，还没有实现多路 socket / forward / sync
+- **命令串行执行**：一条 USB 连接上只能同时跑一条 shell，Web 端并发请求会排队
+- **没有 TLS / 认证**：Web 控制台是明文的，只有连上热点的人才能访问，
+  但请不要把这块板子暴露到不可信网络
+- 结果长度上限 4096 字节，`dumpsys` 之类超长输出会被截断
+- 还没有实现多路 socket / forward / file sync
