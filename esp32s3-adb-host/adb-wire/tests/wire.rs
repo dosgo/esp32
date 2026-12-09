@@ -17,9 +17,10 @@ fn cnxn_header_matches_aosp_layout() {
     .unwrap();
 
     // command "CNXN" | version | max_payload | len=7 | check=562 | magic
+    // version = 0x01000001（skip checksum，对齐 AOSP 2017 起的行为）
     let expected_header: [u8; 24] = [
         0x43, 0x4e, 0x58, 0x4e, // 0x4e584e43 LE = "CNXN"
-        0x00, 0x00, 0x00, 0x01, // 0x01000000 LE
+        0x01, 0x00, 0x00, 0x01, // 0x01000001 LE
         0x00, 0x10, 0x00, 0x00, // 4096 LE
         0x07, 0x00, 0x00, 0x00, // payload length
         0x32, 0x02, 0x00, 0x00, // 562 = 'h'+'o'+'s'+'t'+':'+':'+0
@@ -39,7 +40,7 @@ fn constants_match_aosp_adb_h() {
     assert_eq!(A_OKAY, 0x59414b4f);
     assert_eq!(A_CLSE, 0x45534c43);
     assert_eq!(A_WRTE, 0x45545257);
-    assert_eq!(A_VERSION, 0x01000000);
+    assert_eq!(A_VERSION, 0x01000001);
     assert_eq!((ADB_CLASS, ADB_SUBCLASS, ADB_PROTOCOL), (0xff, 0x42, 0x01));
 }
 

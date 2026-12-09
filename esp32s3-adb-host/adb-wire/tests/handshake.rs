@@ -46,12 +46,13 @@ fn full_handshake_auth_open_write_close() {
     assert_eq!(msg(&resp[0]).data[0], 0x42);
     assert_eq!(host.phase(), Phase::WaitCnxn);
 
-    // 验签失败，device 再发一个 TOKEN -> 这轮才回公钥
+    // 验签失败，device 再发一个 TOKEN -> 这轮重签名并补发公钥
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x42; 20])).unwrap();
-    assert_eq!(resp.len(), 1, "第二次 TOKEN 回公钥");
-    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(resp.len(), 2, "第二次 TOKEN 回签名 + 公钥");
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
+    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
     // pubkey 必须以 NUL 结尾（adbd 按 C 字符串读）
-    assert_eq!(msg(&resp[0]).data, b"PUBKEY esp32s3@local\0");
+    assert_eq!(msg(&resp[1]).data, b"PUBKEY esp32s3@local\0");
 
     // 用户在手机上点了「一律允许」-> device 回 CNXN
     let (resp, _) = host
@@ -91,21 +92,25 @@ fn auth_is_two_step_signature_then_public_key() {
     let signer = FakeSigner;
     let mut host = AdbHost::new(&signer, b"KEY esp32s3@local", "id");
 
-    // 第一次 TOKEN：只发签名（带 SHA 前缀的 256 字节），不发公钥
+    // 第一次 TOKEN：只发签名（每个 token 都要重新签）
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x11; 20])).unwrap();
     assert_eq!(resp.len(), 1);
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
     assert_eq!(msg(&resp[0]).data[0], 0x11);
 
-    // 第二次 TOKEN：发公钥
+    // 第二次 TOKEN：重签名（对应新 token）+ 补发公钥
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
-    assert_eq!(resp.len(), 1);
-    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
-    assert_eq!(msg(&resp[0]).data, b"KEY esp32s3@local\0");
+    assert_eq!(resp.len(), 2);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
+    assert_eq!(msg(&resp[0]).data[0], 0x22, "必须用新 token 重签名");
+    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(msg(&resp[1]).data, b"KEY esp32s3@local\0");
 
-    // 第三次 TOKEN（极端：用户一直没点）：再回签名，不能重复刷公钥
+    // 第三次 TOKEN：继续重签名，但公钥不再重复发
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x33; 20])).unwrap();
-    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
+    assert_eq!(msg(&resp[0]).data[0], 0x33);
 
     assert_eq!(host.phase(), Phase::WaitCnxn);
 }

@@ -263,6 +263,26 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
     }
     let port = target.ok_or("Hub 下游未检测到设备（手机是否插在充电专用口）")?;
 
+    // 先清掉这个端口上残留的变更位，再复位。
+    // 带着挂起的 C_PORT_CONNECTION 去复位，复位后连接状态会短暂闪现再消失，
+    // 导致后续枚举时端口被误判为无设备（实测 status 0x00010103 -> 0x00000103）。
+    for feat in [FEAT_C_PORT_CONNECTION, FEAT_C_PORT_RESET] {
+        let _ = pipe
+            .control_out(&port_feature(REQ_CLEAR_FEATURE, feat, port), &[])
+            .await;
+    }
+    Timer::after(Duration::from_millis(20)).await;
+
+    // 清位后重新确认设备仍在该端口（避免选到刚掉线的端口）
+    let mut recheck = [0u8; 4];
+    if pipe.control_in(&get_port_status(port), &mut recheck).await.is_ok() {
+        let s = u32::from_le_bytes(recheck);
+        println!("[usb] 清位后 port {} status={:#010x} conn={}", port, s, s & 1);
+        if s & ST_CONNECTION == 0 {
+            return Err("清位后端口已无设备，请重新插拔手机");
+        }
+    }
+
     pipe.control_out(&port_feature(REQ_SET_FEATURE, FEAT_PORT_RESET, port), &[])
         .await
         .map_err(|_| "Hub 端口复位请求失败")?;
@@ -285,12 +305,24 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
             }
         }
     }
-    let _ = pipe
-        .control_out(&port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_RESET, port), &[])
-        .await;
-    let _ = pipe
-        .control_out(&port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_CONNECTION, port), &[])
-        .await;
+    // 清两条变更位并各自回读确认，避免带着挂起的 C_PORT_* 去枚举下游。
+    // USB 2.0 要求复位后下游设备有恢复时间；全速手机尤其需要。
+    for (feat, name) in [
+        (FEAT_C_PORT_RESET, "C_PORT_RESET"),
+        (FEAT_C_PORT_CONNECTION, "C_PORT_CONNECTION"),
+    ] {
+        let _ = pipe
+            .control_out(&port_feature(REQ_CLEAR_FEATURE, feat, port), &[])
+            .await;
+        let mut s = [0u8; 4];
+        if pipe.control_in(&get_port_status(port), &mut s).await.is_ok() {
+            println!(
+                "[usb] 清 {} 后 status={:#010x}",
+                name,
+                u32::from_le_bytes(s)
+            );
+        }
+    }
     println!(
         "[usb] 复位后 port {} status={:#010x} ena={} reset={}",
         port,
@@ -303,7 +335,8 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
     }
     println!("[usb] Hub port {} 复位完成", port);
     drop(pipe);
-    Timer::after(Duration::from_millis(30)).await;
+    // 规范给的恢复时间是 10ms；留足 150ms，让 adbd 完成 usb 重新初始化。
+    Timer::after(Duration::from_millis(150)).await;
 
     // ---------- 阶段 3：枚举 Hub 下游的手机 ----------
     // Full-Speed Hub 只是广播总线，默认地址 0 的事务会被转发到刚复位的端口。

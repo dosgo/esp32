@@ -30,8 +30,15 @@ pub const A_CLSE: u32 = 0x4553_4c43;
 pub const A_WRTE: u32 = 0x4554_5257;
 pub const A_STLS: u32 = 0x534c_5453;
 
-/// ADB protocol version 1 (with checksum). 0x01000001 = "skip checksum" variant.
-pub const A_VERSION: u32 = 0x0100_0000;
+/// ADB protocol version.
+/// 0x01000000 = 带 checksum；0x01000001 = skip checksum（AOSP 2017 起默认）。
+/// 对齐 PC adb / Go libadb 用 0x01000001，让 adbd 走 skip-checksum 分支，
+/// 少一个可能出错的环节。
+pub const A_VERSION: u32 = 0x0100_0001;
+/// CNXN 里声明的 max payload。PC adb 与 Go libadb 都发 1MB，
+/// 本固件实际收发远小于此值，声明大一些只为对齐主机行为。
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
+/// 本实现单包 payload 上限（编码/解码缓冲按此分配）。
 pub const MAX_PAYLOAD_V1: usize = 4096;
 
 /// `A_AUTH` arg0 values (adb/adb_auth.h).

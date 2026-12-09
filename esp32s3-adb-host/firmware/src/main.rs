@@ -55,6 +55,11 @@ const VBUS_SWITCHED: bool = false;
 
 impl adb_wire::session::TokenSigner for adbkey::AdbKey {
     fn sign(&self, token: &[u8]) -> Result<Vec<u8>, &'static str> {
+        // 打印 token 便于和 PC 上的 `openssl dgst -sha1 -sign` 对照复算，
+        // 排查「签名算错」还是「USB 传输丢字节」时非常有用。
+        let thex: alloc::string::String =
+            token.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+        println!("[sig] token={}", thex);
         self.sign_token(token)
     }
 }
@@ -131,7 +136,19 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
                         }
                         Err(e) => {
                             println!("[usb] 枚举失败：{}", e);
-                            break;
+                            // 频繁握手后 adbd 会短暂不稳（描述符/SET_CONFIGURATION 失败），
+                            // 多试几轮通常能恢复，别一次失败就放弃。
+                            attempts += 1;
+                            if attempts > 6 {
+                                break;
+                            }
+                            let _ = enumerate::revive_hub_port(
+                                &alloc,
+                                enumerate::DEV_ADDR,
+                                1,
+                            )
+                            .await;
+                            Timer::after(Duration::from_millis(600)).await;
                         }
                     }
                 }
@@ -174,9 +191,13 @@ macro_rules! send_adb_packet {
             println!("[adb] OUT(hdr) err={:?}", e);
             return Err("USB OUT 报文头发送失败");
         }
-        // payload 必须逐 MPS 发送：驱动 write_fifo 会把整个 buffer 一次性灌进
-        // TxFIFO 且不检查剩余空间，723 字节的公钥这样发会丢字节/触发 ABORT，
-        // 现象就是手机收到半截公钥后彻底静默（不弹窗也不回 CNXN）。
+        // payload 必须**按 MPS 分块**发送。
+        //
+        // 驱动的 `write_fifo` 是把整个 buffer 一次性灌进 DWC2 TxFIFO，且完全
+        // 不检查 FIFO 剩余空间。FIFO 装满后多出来的字节会被静默丢弃。
+        // 723 字节的公钥远超 FIFO 深度，整包发必然残缺 —— adbd 拿到半截
+        // 公钥后既不解析也不弹窗，手机一声不响（本次最隐蔽的一个坑）。
+        // 每次只发一个 MPS（64B），FIFO 一定装得下。
         let mut off = 0usize;
         while off < data.len() {
             let end = core::cmp::min(off + mps, data.len());
@@ -185,6 +206,14 @@ macro_rules! send_adb_packet {
                 return Err("USB OUT 负载发送失败");
             }
             off = end;
+        }
+        // payload 长度是 MPS 整数倍时，总线上没有短包，adbd 的 FunctionFS
+        // 不会结束这次 request，必须补 ZLP（签名 256B = 4×64 正是这种情况）。
+        if !data.is_empty() && data.len() % mps == 0 {
+            if let Err(e) = $out.request_out(&[], true).await {
+                println!("[adb] OUT(zlp) err={:?}", e);
+                return Err("USB OUT ZLP 发送失败");
+            }
         }
     }};
 }
@@ -196,7 +225,8 @@ async fn run(
     key: &adbkey::AdbKey,
 ) -> Result<(), &'static str> {
     let dev_addr = iface.dev_addr;
-    let hub_port = iface.hub_port;
+    // hub 端口号仅用于枚举阶段，run() 内部不直接使用（端口失效由外层重枚举处理）。
+    let _hub_port = iface.hub_port;
 
     let (addr_in, mps_in) = iface.ep_in.ok_or("缺少 bulk IN 端点")?;
     let (addr_out, mps_out) = iface.ep_out.ok_or("缺少 bulk OUT 端点")?;
@@ -230,6 +260,11 @@ async fn run(
         include_bytes!("../keys/adbkey.pub"),
         SHELL_COMMAND,
     );
+    // 自检：确认内嵌公钥完整（总长与首字节），排查编译期内容异常。
+    {
+        let pk: &[u8] = include_bytes!("../keys/adbkey.pub");
+        println!("[key] pubkey {} 字节", pk.len());
+    }
     let mut tx: Vec<Vec<u8>> = vec![session.start()];
     println!("[adb] CNXN 已发；首次连接请在手机上点「允许 USB 调试」");
 
@@ -245,6 +280,17 @@ async fn run(
         // AOSP UsbConnection::Write 分两段：先 24 字节 amessage，再 payload。
         // 合并成一个 URB 会让 adbd 卡在等 payload。
         for pkt in tx.drain(..) {
+            // 公钥包（A_AUTH + arg0=3 + 723 字节）单独标记，便于在日志里确认
+            if pkt.len() > adb_wire::HEADER_LEN + 500 {
+                let arg0 = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                if arg0 == adb_wire::AUTH_RSAPUBLICKEY {
+                    println!(
+                        "[pubkey] 发送公钥包：总长 {} 字节（含 24 头），payload {} 字节",
+                        pkt.len(),
+                        pkt.len() - adb_wire::HEADER_LEN
+                    );
+                }
+            }
             send_adb_packet!(out_pipe, pkt, mps_out as usize);
         }
 
@@ -265,8 +311,8 @@ async fn run(
         .await
         {
             Err(_) => {
-                // AOSP：私钥用尽后发公钥。很多 ROM 验签失败不发新 token，
-                // 只能自己补发，adbd 收到公钥才会弹授权框。
+                // AOSP：私钥用尽后发公钥。部分 ROM 验签失败后不主动发新 token，
+                // 只能超时后自己补发，adbd 收到公钥才会弹授权框。
                 if let Some(pk) = session.pending_publickey() {
                     println!("[adb] 未等到新 token，补发公钥（应触发手机弹窗）");
                     tx.push(pk);
@@ -302,23 +348,6 @@ async fn run(
                 in_retry += 1;
                 if in_retry <= 3 || in_retry % 10 == 0 {
                     println!("[adb] bulk IN err={:?}（{}）", e, in_retry);
-                }
-                if in_retry <= 3 {
-                    let base = esp_hal::peripherals::USB0::PTR as *const u32;
-                    let hprt = unsafe { core::ptr::read_volatile(base.add(0x440 / 4)) };
-                    let hcint: u32 = unsafe {
-                        (0..4)
-                            .map(|i| core::ptr::read_volatile(base.add((0x520 + i * 0x20) / 4)))
-                            .find(|v| *v != 0)
-                            .unwrap_or(0)
-                    };
-                    println!(
-                        "[dbg] HPRT={:#010x} conn={} ena={} HCINT={:#010x}",
-                        hprt,
-                        hprt & 1,
-                        (hprt >> 2) & 1,
-                        hcint
-                    );
                 }
                 need_rebuild_in = true;
                 if in_retry > 30 {

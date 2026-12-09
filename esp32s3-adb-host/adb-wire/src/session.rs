@@ -44,6 +44,8 @@ pub struct AdbHost<'a, S: TokenSigner> {
     signature_sent: bool,
     /// 是否已把 RSAPUBLICKEY 发出去（避免重复弹窗）。
     publickey_sent: bool,
+    /// 本轮 feed 刚发过公钥。
+    pubkey_just_sent: bool,
 }
 
 impl<'a, S: TokenSigner> AdbHost<'a, S> {
@@ -61,6 +63,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             shell_out: Vec::new(),
             signature_sent: false,
             publickey_sent: false,
+            pubkey_just_sent: false,
         }
     }
 
@@ -73,7 +76,12 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
     /// banner 用完整的 `host::features=...` 形式（对齐 Go libadb 的
     /// SYSTEM_IDENTITY_STRING_HOST）。裸 `host::` 部分 ROM 会直接断链。
     pub fn start(&mut self) -> Vec<u8> {
-        packet(A_CNXN, A_VERSION, MAX_PAYLOAD_V1 as u32, HOST_BANNER)
+        packet(A_CNXN, A_VERSION, MAX_PAYLOAD as u32, HOST_BANNER)
+    }
+
+    /// 本轮 feed 是否刚把公钥发出去（供固件判断要不要补发 CNXN 试探）。
+    pub fn just_sent_publickey(&self) -> bool {
+        self.pubkey_just_sent
     }
 
     /// 当前是否已发过签名、正在等手机回新 token。
@@ -111,6 +119,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         self.rx.extend_from_slice(bytes);
         let mut out = Vec::new();
         let mut finished = None;
+        self.pubkey_just_sent = false;
 
         loop {
             let parsed = match decode(&self.rx) {
@@ -139,17 +148,18 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     if data.len() != TOKEN_SIZE {
                         continue;
                     }
+                    // 每次收到 TOKEN 都用它重新签名。adbd 验的是「最近一次发出去的
+                    // token」，复用旧签名必然失败。
                     let sig = self.signer.sign(&data)?;
-                    // 第一轮：先只发签名。手机验签失败会再回一个 TOKEN。
-                    // 第二轮（第二次收到 TOKEN）：签名已发过，这次发公钥，
-                    // adbd 收到 RSAPUBLICKEY 后才会弹「允许 USB 调试」。
-                    // 顺序见 Go libadb 的 Android 10 分支与 AOSP adb_auth_host.cpp；
-                    // 把公钥和签名一起提前发，adbd 流程会被打乱并直接断链。
-                    if !self.signature_sent {
-                        out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
-                        self.signature_sent = true;
-                    } else {
+                    out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
+
+                    // 第二轮起再补发公钥：adbd 收到 RSAPUBLICKEY 才会把 key 交给
+                    // framework 弹「允许 USB 调试」。AOSP 语义是「私钥用尽后发公钥」，
+                    // 我们只有一把 key，所以第二次 TOKEN 就是「用尽」的时刻。
+                    // 公钥必须跟在签名之后单独发，不能和签名合并成一次写。
+                    if self.signature_sent && !self.publickey_sent {
                         self.publickey_sent = true;
+                        self.pubkey_just_sent = true;
                         out.push(packet(
                             A_AUTH,
                             AUTH_RSAPUBLICKEY,
@@ -157,6 +167,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                             &self.pubkey_payload,
                         ));
                     }
+                    self.signature_sent = true;
                 }
 
                 A_CNXN if self.phase == Phase::WaitCnxn => {

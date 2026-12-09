@@ -66,6 +66,11 @@ pub fn init(vbus_pin: Option<&mut esp_hal::gpio::Output<'static>>) -> OtgHostIns
     OtgHostInstance {
         regs: regs(),
         state: HOST_STATE.as_host_state(),
+        // 256 字是本板实测可用的稳定值（改成 1024 会导致枚举阶段直接卡死）。
+        // 驱动会按 rx=total/2、nptx=total/4 切分，bulk OUT 的 TxFIFO 只有
+        // 64 字 = 256 字节，而 `write_fifo` 会整包灌入且不检查剩余空间。
+        // 所以 payload 必须在**调用方按 MPS 分块**（见 main.rs 的 send_adb_packet!），
+        // 不能指望 FIFO 自己扛住 723 字节的公钥。
         fifo_depth_words: 256,
         phy_type: PhyType::InternalFullSpeed,
     }
