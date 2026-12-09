@@ -1,0 +1,207 @@
+//! ADB host 会话状态机：CNXN -> AUTH -> OPEN shell: -> WRTE/OKAY -> CLSE
+//!
+//! 平台无关（只依赖报文编解码 + alloc），USB 收发由固件负责。
+//! 放在协议层是为了能在 PC 上跑完整的握手模拟测试。
+//!
+//! 认证：adbd 发 `A_AUTH(TOKEN, 20 bytes)`，host 用 RSA 私钥签名后回
+//! `A_AUTH(SIGNATURE)`，并**紧接着**回 `A_AUTH(RSAPUBLICKEY)`。这与 AOSP
+//! `adb_auth_host.cpp` 一致：公钥已被信任时 device 会忽略第二个包；未被信任
+//! 时用它弹出「允许 USB 调试吗」。若用户还没点，device 会再发一个 TOKEN，
+//! 本状态机会再回一轮，直到收到 CNXN。
+
+use crate::*;
+use alloc::{vec, vec::Vec};
+
+const LOCAL_ID: u32 = 1;
+
+/// CNXN banner。裸 `host::` 不带 features 时部分 ROM 会直接断链，
+/// 但特性列表过长/含不认识项也可能被拒。先只声明最小的 `shell_v2,cmd`。
+const HOST_BANNER: &[u8] = b"host::features=shell_v2,cmd\0";
+
+pub trait TokenSigner {
+    fn sign(&self, token: &[u8]) -> Result<Vec<u8>, &'static str>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    WaitCnxn,
+    WaitOkay,
+    Receiving,
+    Done,
+}
+
+pub struct AdbHost<'a, S: TokenSigner> {
+    signer: &'a S,
+    rx: Vec<u8>,
+    /// adbkey.pub 全文 + 结尾 NUL（adbd 按 C 字符串解析）
+    pubkey_payload: Vec<u8>,
+    service: &'static str,
+    phase: Phase,
+    remote_id: u32,
+    shell_out: Vec<u8>,
+    /// 是否已经回过 A_AUTH(SIGNATURE)。
+    /// 第一次 TOKEN 回签名，第二次 TOKEN 回公钥 —— 两者绝不能合并发送。
+    signature_sent: bool,
+    /// 是否已把 RSAPUBLICKEY 发出去（避免重复弹窗）。
+    publickey_sent: bool,
+}
+
+impl<'a, S: TokenSigner> AdbHost<'a, S> {
+    pub fn new(signer: &'a S, pubkey_blob: &[u8], service: &'static str) -> Self {
+        let mut pubkey_payload = Vec::with_capacity(pubkey_blob.len() + 1);
+        pubkey_payload.extend_from_slice(pubkey_blob);
+        pubkey_payload.push(0);
+        Self {
+            signer,
+            rx: Vec::new(),
+            pubkey_payload,
+            service,
+            phase: Phase::WaitCnxn,
+            remote_id: 0,
+            shell_out: Vec::new(),
+            signature_sent: false,
+            publickey_sent: false,
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// 连接建立后第一个要发的包：CNXN(host banner)。
+    ///
+    /// banner 用完整的 `host::features=...` 形式（对齐 Go libadb 的
+    /// SYSTEM_IDENTITY_STRING_HOST）。裸 `host::` 部分 ROM 会直接断链。
+    pub fn start(&mut self) -> Vec<u8> {
+        packet(A_CNXN, A_VERSION, MAX_PAYLOAD_V1 as u32, HOST_BANNER)
+    }
+
+    /// 当前是否已发过签名、正在等手机回新 token。
+    /// 若手机不回，固件侧要主动调 `pending_publickey()` 补发公钥
+    /// （等价于 AOSP「私钥都用完了，发公钥」的语义）。
+    pub fn awaiting_second_token(&self) -> bool {
+        self.signature_sent && !self.publickey_sent
+    }
+
+    /// 主动生成公钥包（AOSP 的 send_auth_publickey）。
+    /// adbd 收到它才会把公钥交给 framework 弹出「允许 USB 调试」。
+    pub fn pending_publickey(&mut self) -> Option<Vec<u8>> {
+        if !self.signature_sent || self.publickey_sent {
+            return None;
+        }
+        self.publickey_sent = true;
+        Some(packet(
+            A_AUTH,
+            AUTH_RSAPUBLICKEY,
+            0,
+            &self.pubkey_payload,
+        ))
+    }
+
+    /// 喂入 USB bulk IN 收到的原始字节，返回 (待发 ADB 包列表, shell 最终输出)。
+    /// USB 包可能只装下半个 ADB 报文，所以内部自行累积重组。
+    pub fn feed(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), &'static str> {
+        if self.phase == Phase::Done {
+            return Ok((Vec::new(), None));
+        }
+
+        self.rx.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut finished = None;
+
+        loop {
+            let parsed = match decode(&self.rx) {
+                Ok((msg, used)) => Some((
+                    msg.command,
+                    msg.arg0,
+                    msg.arg1,
+                    msg.data.to_vec(),
+                    used,
+                )),
+                Err(WireError::NeedMore) => None,
+                // 流错位或非法长度：清空重来，等下一个完整报文
+                Err(_) => {
+                    self.rx.clear();
+                    return Err("ADB 报文解析失败");
+                }
+            };
+            let (command, arg0, _arg1, data, used) = match parsed {
+                Some(v) => v,
+                None => break,
+            };
+            self.rx.drain(..used);
+
+            match command {
+                A_AUTH if arg0 == AUTH_TOKEN => {
+                    if data.len() != TOKEN_SIZE {
+                        continue;
+                    }
+                    let sig = self.signer.sign(&data)?;
+                    // 第一轮：先只发签名。手机验签失败会再回一个 TOKEN。
+                    // 第二轮（第二次收到 TOKEN）：签名已发过，这次发公钥，
+                    // adbd 收到 RSAPUBLICKEY 后才会弹「允许 USB 调试」。
+                    // 顺序见 Go libadb 的 Android 10 分支与 AOSP adb_auth_host.cpp；
+                    // 把公钥和签名一起提前发，adbd 流程会被打乱并直接断链。
+                    if !self.signature_sent {
+                        out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
+                        self.signature_sent = true;
+                    } else {
+                        self.publickey_sent = true;
+                        out.push(packet(
+                            A_AUTH,
+                            AUTH_RSAPUBLICKEY,
+                            0,
+                            &self.pubkey_payload,
+                        ));
+                    }
+                }
+
+                A_CNXN if self.phase == Phase::WaitCnxn => {
+                    self.phase = Phase::WaitOkay;
+                    let mut svc = Vec::with_capacity(self.service.len() + 7);
+                    svc.extend_from_slice(b"shell:");
+                    svc.extend_from_slice(self.service.as_bytes());
+                    svc.push(0);
+                    out.push(packet(A_OPEN, LOCAL_ID, 0, &svc));
+                }
+
+                A_OKAY if self.phase == Phase::WaitOkay => {
+                    // device 回的 OKAY: arg0 = 它的 remote id, arg1 = 我们的 local id
+                    self.remote_id = arg0;
+                    self.phase = Phase::Receiving;
+                }
+
+                A_WRTE => {
+                    self.shell_out.extend_from_slice(&data);
+                    // 每个 WRTE 都要回 OKAY，否则 adbd 会因为流控停发
+                    out.push(packet(A_OKAY, LOCAL_ID, self.remote_id, &[]));
+                }
+
+                A_CLSE => {
+                    self.phase = Phase::Done;
+                    finished = Some(core::mem::take(&mut self.shell_out));
+                    out.push(packet(A_CLSE, LOCAL_ID, self.remote_id, &[]));
+                }
+
+                _ => {}
+            }
+
+            if self.phase == Phase::Done {
+                break;
+            }
+        }
+
+        Ok((out, finished))
+    }
+}
+
+fn packet(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0u8; HEADER_LEN + data.len()];
+    let n = encode(Message { command, arg0, arg1, data }, &mut buf)
+        .expect("packet buffer is sized to header + payload");
+    buf.truncate(n);
+    buf
+}

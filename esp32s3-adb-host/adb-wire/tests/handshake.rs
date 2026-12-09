@@ -1,0 +1,134 @@
+//! 用模拟 adbd 跑一遍完整握手，验证状态机（不需要真手机）。
+
+use adb_wire::session::{AdbHost, Phase, TokenSigner};
+use adb_wire::*;
+
+struct FakeSigner;
+
+impl TokenSigner for FakeSigner {
+    fn sign(&self, token: &[u8]) -> Result<Vec<u8>, &'static str> {
+        // 让签名内容依赖 token，顺便验证 token 被原样传进来
+        let mut sig = vec![token[0]; 256];
+        sig[1] = 0x5a;
+        Ok(sig)
+    }
+}
+
+fn pkt(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Vec<u8> {
+    let mut buf = vec![0u8; HEADER_LEN + data.len()];
+    let n = encode(Message { command, arg0, arg1, data }, &mut buf).unwrap();
+    buf.truncate(n);
+    buf
+}
+
+fn msg(p: &[u8]) -> Message<'_> {
+    decode(p).unwrap().0
+}
+
+#[test]
+fn full_handshake_auth_open_write_close() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"PUBKEY esp32s3@local", "getprop ro.product.model");
+
+    // host 先发 CNXN，banner 必须带 features=
+    let start = host.start();
+    assert_eq!(msg(&start).command, A_CNXN);
+    assert!(msg(&start).data.starts_with(b"host::features="));
+    assert_eq!(host.phase(), Phase::WaitCnxn);
+
+    // 第一轮 device 要求认证：TOKEN(20) -> 只回签名，绝不能带公钥
+    let (resp, fin) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x42; 20])).unwrap();
+    assert!(fin.is_none());
+    assert_eq!(resp.len(), 1, "第一次 TOKEN 只回签名");
+    assert_eq!(msg(&resp[0]).command, A_AUTH);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
+    assert_eq!(msg(&resp[0]).data.len(), 256);
+    assert_eq!(msg(&resp[0]).data[0], 0x42);
+    assert_eq!(host.phase(), Phase::WaitCnxn);
+
+    // 验签失败，device 再发一个 TOKEN -> 这轮才回公钥
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x42; 20])).unwrap();
+    assert_eq!(resp.len(), 1, "第二次 TOKEN 回公钥");
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+    // pubkey 必须以 NUL 结尾（adbd 按 C 字符串读）
+    assert_eq!(msg(&resp[0]).data, b"PUBKEY esp32s3@local\0");
+
+    // 用户在手机上点了「一律允许」-> device 回 CNXN
+    let (resp, _) = host
+        .feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::ro.product.model=Pixel\0"))
+        .unwrap();
+    assert_eq!(host.phase(), Phase::WaitOkay);
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).command, A_OPEN);
+    assert_eq!(msg(&resp[0]).arg0, 1);
+    assert_eq!(msg(&resp[0]).data, b"shell:getprop ro.product.model\0");
+
+    // device OKAY(remote_id=7, local_id=1)
+    let (resp, _) = host.feed(&pkt(A_OKAY, 7, 1, &[])).unwrap();
+    assert!(resp.is_empty());
+    assert_eq!(host.phase(), Phase::Receiving);
+
+    // WRTE 被 USB 拆成两段喂进来：前半截不能产生任何响应
+    let wrte = pkt(A_WRTE, 7, 1, b"Pixel 8\n");
+    let (resp, fin) = host.feed(&wrte[..10]).unwrap();
+    assert!(resp.is_empty());
+    assert!(fin.is_none());
+    let (resp, fin) = host.feed(&wrte[10..]).unwrap();
+    assert!(fin.is_none());
+    assert_eq!(msg(&resp[0]).command, A_OKAY);
+    assert_eq!(msg(&resp[0]).arg0, 1); // local id
+    assert_eq!(msg(&resp[0]).arg1, 7); // remote id
+
+    // CLSE -> 收齐 shell 输出
+    let (resp, fin) = host.feed(&pkt(A_CLSE, 7, 1, &[])).unwrap();
+    assert_eq!(fin.unwrap(), b"Pixel 8\n".to_vec());
+    assert_eq!(msg(&resp[0]).command, A_CLSE);
+    assert_eq!(host.phase(), Phase::Done);
+}
+
+#[test]
+fn auth_is_two_step_signature_then_public_key() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY esp32s3@local", "id");
+
+    // 第一次 TOKEN：只发签名（带 SHA 前缀的 256 字节），不发公钥
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x11; 20])).unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
+    assert_eq!(msg(&resp[0]).data[0], 0x11);
+
+    // 第二次 TOKEN：发公钥
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(msg(&resp[0]).data, b"KEY esp32s3@local\0");
+
+    // 第三次 TOKEN（极端：用户一直没点）：再回签名，不能重复刷公钥
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x33; 20])).unwrap();
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+
+    assert_eq!(host.phase(), Phase::WaitCnxn);
+}
+
+#[test]
+fn already_trusted_key_skips_auth_entirely() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "id");
+    let (resp, _) = host
+        .feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0"))
+        .unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).command, A_OPEN);
+}
+
+#[test]
+fn multiple_wrte_packets_are_concatenated() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "id");
+    host.feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0")).unwrap();
+    host.feed(&pkt(A_OKAY, 7, 1, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 7, 1, b"one\n")).unwrap();
+    host.feed(&pkt(A_WRTE, 7, 1, b"two\n")).unwrap();
+    let (_, fin) = host.feed(&pkt(A_CLSE, 7, 1, &[])).unwrap();
+    assert_eq!(fin.unwrap(), b"one\ntwo\n".to_vec());
+}

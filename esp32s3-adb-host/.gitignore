@@ -1,0 +1,10 @@
+# 构建产物
+target/
+*.bin
+
+# 私钥：绝对不要提交（adbkey 是本机专用的调试身份凭据）
+firmware/keys/adbkey
+firmware/keys/adbkey.der
+
+# 生成物
+firmware/keys/*.pem

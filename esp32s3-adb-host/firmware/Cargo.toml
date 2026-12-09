@@ -1,0 +1,42 @@
+[package]
+name = "esp32s3-adb-host"
+version = "0.1.0"
+edition = "2021"
+resolver = "2"
+
+# ESP32-S3 as a real ADB host: the board itself performs CNXN + RSA auth and
+# runs `shell:` services against the phone. No PC adb server, no WiFi, no TCP.
+#
+# Reuses the USB Host layer (usb_host.rs / enumerate.rs) from esp32s3-adb-proxy:
+# esp-hal 1.1.2 + embassy-usb-synopsys-otg 0.4.0 host driver.
+# Logging goes out UART0 -> CH343 -> COM6, because USB-Serial-JTAG shares
+# GPIO19/20 with USB OTG and disappears in host mode.
+
+[dependencies]
+adb-wire = { path = "../adb-wire" }
+
+critical-section = "1.2.0"
+embassy-executor = { version = "0.10.0", features = ["executor-thread"] }
+embassy-time = { version = "0.5.1", features = ["generic-queue-8"] }
+embassy-usb-driver = "0.2.2"
+embassy-usb-synopsys-otg = { version = "0.4.0", features = ["host"] }
+esp-alloc = "0.10.0"
+esp-backtrace = { version = "0.19.0", features = ["esp32s3", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32s3"] }
+esp-hal = { version = "1.1.2", features = ["esp32s3", "unstable"] }
+esp-println = { version = "0.17.0", default-features = false, features = ["esp32s3", "uart"] }
+esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi"] }
+esp-rtos = { version = "0.3.0", features = ["esp32s3", "embassy", "esp-radio"] }
+static_cell = "2.1.1"
+
+# RSA-2048 / SHA-1 PKCS#1 v1.5 signing of the adbd AUTH token.
+# Deterministic signature -> no RNG / getrandom needed on Xtensa no_std.
+rsa = { version = "0.9", default-features = false }
+# `oid` gives Sha1 an AssociatedOid, required by SigningKey::new() to build
+# the PKCS#1 v1.5 DigestInfo prefix that adbd's RSA_verify(NID_sha1, ...) expects.
+sha1 = { version = "0.10", default-features = false, features = ["oid"] }
+signature = { version = "2", default-features = false }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1

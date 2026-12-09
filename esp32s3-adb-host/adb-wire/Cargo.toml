@@ -1,0 +1,13 @@
+[package]
+name = "adb-wire"
+version = "0.1.0"
+edition = "2021"
+description = "ADB wire protocol (AOSP adb/adb.h amessage), no_std, platform independent"
+
+[dependencies]
+
+# 只用于 PC 上的验签测试；固件自身的 rsa/sha1/signature 依赖在 firmware/Cargo.toml。
+[dev-dependencies]
+rsa = "0.9"
+sha1 = { version = "0.10", features = ["oid"] }
+signature = "2"
