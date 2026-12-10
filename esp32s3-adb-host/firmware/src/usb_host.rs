@@ -59,7 +59,21 @@ pub fn init(vbus_pin: Option<&mut esp_hal::gpio::Output<'static>>) -> OtgHostIns
         pin.set_high();
     }
 
-    // ---------- 4. 挂中断 ----------
+    // ---------- 4. 给 root port 上电 ----------
+    // DWC2 的 HPRT.PPWR（bit12）控制端口供电。驱动在中断里也会处理，
+    // 但我们用轮询读 HPRT 兜底（WiFi 起来后 USB 中断可能被延迟），
+    // 所以这里先把端口电源打开，保证轮询能读到 conn 位。
+    // 只置 PPWR，PRTRST/PRTENA 交给驱动，避免抢时序。
+    {
+        let base = esp_hal::peripherals::USB0::PTR as *const u32;
+        let hprt_ptr = unsafe { base.add(0x440 / 4) as *mut u32 };
+        unsafe {
+            let v = core::ptr::read_volatile(hprt_ptr);
+            core::ptr::write_volatile(hprt_ptr, v | (1 << 12));
+        }
+    }
+
+    // ---------- 5. 挂中断 ----------
     interrupt::bind_handler(esp_hal::peripherals::Interrupt::USB, usb_irq);
     interrupt::enable(esp_hal::peripherals::Interrupt::USB, Priority::max());
 

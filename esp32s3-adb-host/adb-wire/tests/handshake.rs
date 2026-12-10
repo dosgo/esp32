@@ -28,6 +28,9 @@ fn msg(p: &[u8]) -> Message<'_> {
 #[test]
 fn full_handshake_auth_open_write_close() {
     let signer = FakeSigner;
+    // 公钥发送用全局标记限制「一次上电只弹一次」，测试之间必须重置，
+    // 否则前一个测试把它置 true 后，这个测试就拿不到公钥包了。
+    adb_wire::session::allow_reprompt_publickey();
     let mut host = AdbHost::new(&signer, b"PUBKEY esp32s3@local", "getprop ro.product.model");
 
     // host 先发 CNXN，banner 必须带 features=

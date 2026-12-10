@@ -11,6 +11,21 @@
 
 use crate::*;
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// 整个上电周期内是否已经发过公钥。
+///
+/// **必须是全局的**：`run()` 每次重新枚举都会 new 一个 AdbHost，实例级的
+/// `publickey_sent` 会跟着重置。如果只用实例级标记，拔插一次就重发一次公钥，
+/// 手机屏幕就会再弹一次授权框 —— 用户体验很差，而且拔插几次能弹几次。
+/// 用全局标记保证「一次上电只弹一次」。
+static PUBKEY_SENT_GLOBAL: AtomicBool = AtomicBool::new(false);
+
+/// 允许重新触发一次公钥发送（用户点了「取消」之后想再试时用）。
+/// Web 控制台可以调这个，然后重新插拔手机即可再弹一次窗。
+pub fn allow_reprompt_publickey() {
+    PUBKEY_SENT_GLOBAL.store(false, Ordering::Release);
+}
 
 const LOCAL_ID: u32 = 1;
 
@@ -112,6 +127,16 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         self.phase
     }
 
+    /// 诊断用：是否已回过签名
+    pub fn signature_sent(&self) -> bool {
+        self.signature_sent
+    }
+
+    /// 诊断用：是否已发过公钥
+    pub fn publickey_sent(&self) -> bool {
+        self.publickey_sent
+    }
+
     /// 连接建立后第一个要发的包：CNXN(host banner)。
     ///
     /// banner 用完整的 `host::features=...` 形式（对齐 Go libadb 的
@@ -190,11 +215,19 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     let sig = self.signer.sign(&data)?;
                     out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
 
-                    // 第二轮起再补发公钥：adbd 收到 RSAPUBLICKEY 才会把 key 交给
-                    // framework 弹「允许 USB 调试」。AOSP 语义是「私钥用尽后发公钥」，
-                    // 我们只有一把 key，所以第二次 TOKEN 就是「用尽」的时刻。
-                    // 公钥必须跟在签名之后单独发，不能和签名合并成一次写。
-                    if self.signature_sent && !self.publickey_sent {
+                    // 公钥**整个上电周期只发一次**。
+                    //
+                    // AOSP 语义：私钥用尽后发一次 RSAPUBLICKEY，adbd 把它交给
+                    // framework 弹「允许 USB 调试」。用户不点就是拒绝了，
+                    // 主机不该反复重发 —— 那样手机屏幕会无限弹同一个窗口
+                    // （实测：每隔几轮补发一次，手机上弹窗连环出现，根本没法点）。
+                    //
+                    // 用全局标记而不是实例标记：`run()` 每次重新枚举都会新建
+                    // AdbHost，实例级标记会重置，导致拔插一次就重弹一次。
+                    if self.signature_sent
+                        && !self.publickey_sent
+                        && !PUBKEY_SENT_GLOBAL.swap(true, Ordering::AcqRel)
+                    {
                         self.publickey_sent = true;
                         self.pubkey_just_sent = true;
                         out.push(packet(

@@ -382,6 +382,34 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
     Ok(found2)
 }
 
+/// 复位 hub 上**所有**下游端口。
+///
+/// 拔插手机后我们不一定还知道它插在哪个口（端口号可能变），所以盲扫一遍。
+/// 典型用途：枚举失败（SET_CONFIGURATION 失败）时，说明 hub 那一层还停在
+/// 旧状态，必须把端口重新复位才能让新设备的事务通过。
+pub async fn revive_all_hub_ports(alloc: &OtgHostAllocator<'_>) -> Result<(), &'static str> {
+    // 先确认根端口上还是个 hub
+    let mut pipe: CtrlPipe<'_> = alloc
+        .alloc_pipe::<pipe::Control, pipe::InOut>(DEV_ADDR, &ep0_info(64), None)
+        .map_err(|_| "分配 hub 控制管道失败")?;
+
+    let mut hd = [0u8; 8];
+    if pipe.control_in(&get_hub_descriptor(), &mut hd).await.is_err() {
+        return Err("读取 hub 描述符失败");
+    }
+    let ports = hd[2] as usize;
+    if ports == 0 || ports > 8 {
+        return Err("hub 端口数异常");
+    }
+    drop(pipe);
+
+    for p in 1..=ports as u16 {
+        // 逐个复位。失败不致命（有些端口本来就没插东西），继续下一个。
+        let _ = revive_hub_port(alloc, DEV_ADDR, p).await;
+    }
+    Ok(())
+}
+
 /// 重新拉起 hub 下游端口：清 C_PORT_CONNECTION/C_PORT_RESET 残留状态位，
 /// 再确认 PORT_ENABLE 仍为 1。DWC2 在 hub 路径下偶发 FRMOR（帧内无响应），
 /// 多半是下游端口在枚举后被 hub 静默 suspend，重放一次 enable 即可恢复。

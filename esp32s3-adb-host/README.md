@@ -65,9 +65,20 @@ firmware/     ESP32-S3 固件（no_std / esp-hal + embassy）
 |---|---|---|
 | GET | `/` | 控制台页面 |
 | GET | `/status` | `{"ready":bool,"count":n,"error":n}` |
-| POST | `/adb` | body 即 shell 命令，直接返回执行结果（text/plain） |
+| POST | `/adb` | body 即 shell 命令，立即返回 `{"queued":true,"id":N}` |
+| GET | `/result?id=N` | 取 id=N 那条命令的结果 `{"state":0/1/2,"id":N,"text":"..."}` |
+| POST | `/reauth` | 重置公钥发送标记，配合拔插手机重新弹授权框 |
 
-`503` = 手机未连接或未授权；`504` = 命令超时（20 秒）；`429` = 队列满。
+`202` = 已入队；`429` = 队列满；`503` = 手机未连接或未授权。
+
+**为什么 POST 不等结果**：`web_task` 是单任务串行处理连接的。若在 POST 里同步等
+ADB（最长 20 秒），这期间浏览器并发的 `/status` 轮询全部超时，页面显示
+「板子无响应」，后续命令也全 `NetworkError`。所以改成「入队即返回 + 前端轮询」。
+
+**为什么结果要按 id 匹配**：板子上只有一个结果槽。若只按 `state==2` 判断，
+上一条命令遗留的结果会被当成本条的输出，整体错位一格（实测：点「分辨率」
+显示上一条的答案）。每条命令入队时分配唯一 id，`take_result(id)` 只在
+id 完全匹配时才读走，彻底消除错位。
 
 ## 硬件接线
 
@@ -165,6 +176,49 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    300KB 会直接链接失败（`stack.x: cannot move location counter backwards`）。
    200KB 是实测能同时扛住「WiFi AP + USB host + RSA 签名 + HTTP」的值。
 5. `esp_radio::wifi::event` 需要 `esp-radio` 的 `unstable` feature 才能用。
+
+## 认证 / 热插拔相关的大坑
+
+1. **`adbkey.pub` 和 `adbkey.der` 必须是同一对密钥**。
+   这个项目的公钥是手工塞进固件的（`include_bytes!`），一旦和私钥不是一对，
+   现象是**手机疯狂回 TOKEN、我们疯狂回签名，永远认证不过**（日志里
+   AUTH 循环几十上百次），而且因为手机收到过公钥，看起来像「授权没点」，
+   极易误判成手机问题。
+   自检方法：两个文件的 modulus md5 必须一致
+   ```bash
+   openssl rsa -in adbkey -noout -modulus | md5sum
+   ```
+   换 key 后一定要**同时**重新导出 der 和 pub。
+
+2. **公钥只能在一次上电周期内发一次**。
+   早期为了「别让用户错过弹窗」改成每几轮重发，结果手机屏幕**连环弹授权框**，
+   根本点不掉。现在用全局原子标记（`PUBKEY_SENT_GLOBAL`）限制一次；
+   需要重弹时用 `/reauth` + 拔插手机。
+
+3. **`for pkt in tx.drain(..)` 之后判断 `!tx.is_empty()` 恒为 false**。
+   「发完 CNXN 等 100ms」这段延时因此从来没生效过，第一次 bulk IN 会撞上
+   端口切换窗口直接 BadResponse。必须先 `let sent = !tx.is_empty();` 再 drain。
+
+4. **插着 hub 时拔手机，`HPRT.conn` 不会变 0**（hub 本身还连着）。
+   所以不能只靠 conn 判断「手机拔了」。可靠信号是 **bulk IN 连续失败/超时**，
+   `run()` 里用 `in_retry` 和「连续无数据轮数」双重兜底，超限就退回外层重新枚举。
+   早期没有这层兜底，AUTH 循环会永远空转，主循环根本没机会发现设备已拔出
+   —— 这就是「拔了再插不会自动连接、必须重启板子」的根因。
+
+5. **重新插上手机后，hub 下游端口还停在旧状态**。
+   表现为枚举时报 `SET_CONFIGURATION 失败`，反复重试也没用。
+   必须显式复位 hub 的下游端口（`revive_all_hub_ports`，盲扫所有端口，
+   因为拔插后端口号可能变）。
+
+6. **不要自己改 DWC2 的 `HPRT` 去做端口复位**。
+   驱动的 `wait_for_device_event()` 内部已经做了完整流程
+   （检测连接 → `bus_reset()` → 等 ENABLED）。手动插一脚会破坏驱动的
+   `port_waker`/`port_event` 状态机，现象是「端口 ena=1 但读描述符永远不返回」。
+   HPRT 只读用来判断 conn，不要写。
+
+7. **不要用 `with_timeout` 去取消 `wait_for_device_event()`**。
+   取消会把驱动登记的 waker 留在表里，反复几次驱动彻底卡死
+   （现象：`[net]` 还在打印，`[usb]` 再也不出现任何日志）。
 
 ## 已知限制
 

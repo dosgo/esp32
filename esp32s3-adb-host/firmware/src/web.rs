@@ -12,15 +12,11 @@ use core::fmt::Write as FmtWrite;
 
 use embassy_net::tcp::TcpSocket;
 use embassy_net::Stack;
-use embassy_time::{with_timeout, Duration};
+use embassy_time::Duration;
 use embedded_io_async::Write;
 use heapless::String;
 
 use crate::bridge;
-
-/// 请求处理超时。手机执行 `dumpsys` 之类慢命令时可能几秒，
-/// 给 20 秒余量；超过就回 504 并丢弃结果。
-const REQ_TIMEOUT_SECS: u64 = 20;
 
 #[embassy_executor::task]
 pub async fn web_task(stack: Stack<'static>) {
@@ -82,6 +78,18 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
 
     match (method, path) {
         ("GET", "/") => send_html(sock, INDEX_HTML).await,
+        ("POST", "/reauth") => {
+            // 用户在手机上点了「取消」后想再弹一次授权框时用。
+            // 重置全局公钥标记，下次重新插拔手机就会再发一次公钥。
+            adb_wire::session::allow_reprompt_publickey();
+            send(
+                sock,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                "已重置。请拔插一次手机重新触发授权。".as_bytes(),
+            )
+            .await
+        }
         ("GET", "/status") => {
             let body = status_json();
             send(sock, "200 OK", "application/json", body.as_bytes()).await
@@ -120,26 +128,38 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
                 )
                 .await;
             }
-            if !bridge::submit(cmd) {
+            let id = bridge::submit(cmd);
+            if id == 0 {
                 return send(sock, "429 Too Many Requests", "text/plain", b"(queue full)").await;
             }
 
-            // 等结果。命令是串行的，所以这里收到的就是本条命令的输出。
-            match with_timeout(
-                Duration::from_secs(REQ_TIMEOUT_SECS),
-                bridge::take_result(),
-            )
-            .await
-            {
-                Ok(res) => {
-                    bridge::CMD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    send(sock, "200 OK", "text/plain; charset=utf-8", res.as_bytes()).await
-                }
-                Err(_) => {
-                    bridge::LAST_ERROR.store(2, core::sync::atomic::Ordering::Relaxed);
-                    send(sock, "504 Gateway Timeout", "text/plain", b"(adb timeout)").await
-                }
+            // **立即返回，不等结果**。
+            // 原来这里会同步等 20 秒，导致单任务的 web_task 被占满，
+            // 浏览器并发的 /status 轮询全部超时 → 页面显示「板子无响应」。
+            //
+            // 返回该命令的唯一 id：前端之后用 /result?id=N 精确取自己的结果，
+            // 避免拿到上一条命令的残留（错位一格的根因）。
+            let mut body: String<64> = String::new();
+            let _ = write!(body, "{{\"queued\":true,\"id\":{}}}", id);
+            send(sock, "202 Accepted", "application/json", body.as_bytes()).await
+        }
+        ("GET", path) if path.starts_with("/result") => {
+            // 从 /result?id=N 里取出 id
+            let id: u32 = path
+                .split("id=")
+                .nth(1)
+                .and_then(|s| s.split('&').next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let (state, text, cur_id) = bridge::take_result(id);
+            let mut body: String<4400> = String::new();
+            let _ = write!(body, "{{\"state\":{},\"id\":{},\"text\":\"", state, cur_id);
+            push_json_escaped(&mut body, &text);
+            let _ = body.push_str("\"}");
+            if state == 2 && !text.is_empty() {
+                bridge::CMD_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
+            send(sock, "200 OK", "application/json", body.as_bytes()).await
         }
         _ => send(sock, "404 Not Found", "text/plain", b"not found").await,
     }
@@ -184,6 +204,33 @@ async fn send(
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+/// 极简 JSON 字符串转义：只处理必须转义的字符，控制字符替换成空格。
+fn push_json_escaped(out: &mut String<4400>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            '\n' => {
+                let _ = out.push_str("\\n");
+            }
+            '\r' => {}
+            '\t' => {
+                let _ = out.push_str("\\t");
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = out.push(' ');
+            }
+            c => {
+                let _ = out.push(c);
+            }
+        }
+    }
 }
 
 /// 控制台页面。单文件内联，无外部依赖，离线可用。

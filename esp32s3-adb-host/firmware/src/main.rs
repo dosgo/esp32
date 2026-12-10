@@ -113,6 +113,29 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     println!("=== ESP32-S3 ADB host + Web 控制台 ===");
 
+    // ---------- USB OTG 必须先于 WiFi 初始化 ----------
+    // 实测：如果先 `esp_radio::wifi::new()` 再 `usb_host::init()`，DWC2 的
+    // HPRT 读出来是全 0（寄存器根本不可访问），手机插上永远没反应。
+    // WiFi 初始化会重配时钟树/PHY，把 USB0 外设时钟关掉，之后 init() 再
+    // 打开也无效。所以这里把 OTG host 的初始化提到 WiFi 之前。
+    let instance = if VBUS_SWITCHED {
+        let mut vbus = Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default());
+        usb_host::init(Some(&mut vbus))
+    } else {
+        usb_host::init(None)
+    };
+    let mut host = OtgHost::new(instance);
+    let alloc = host.allocator();
+    // host 必须活到程序结束：它持有 DWC2 的通道状态和 Waker 列表。
+    // 现在主循环只靠 HPRT 轮询，不再调用 host 的方法，但绝不能 drop。
+    let _ = &mut host;
+    println!("[usb] OTG host 已启动，HPRT={:#010x} GSNPSID={:#010x}", usb_hprt(), usb_gsnpsid());
+    println!("[usb] 等待手机插入");
+    if usb_hprt() & 1 == 0 {
+        println!("[usb] 提示：HPRT.conn=0 —— 手机侧 VBUS 可能没供电，");
+        println!("[usb]       或手机没接在「带供电 hub / USB-A 母座」上（CC 下拉会角色反转）");
+    }
+
     // ---------- WiFi AP + 网络栈 ----------
     // USB OTG 用 GPIO19/20，WiFi 走射频，两者不冲突。
     let ap_config = AccessPointConfig::default()
@@ -183,68 +206,140 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
     println!("[key] RSA-2048 host key 已加载");
+    // WiFi 起来后再确认一次 USB 是否还活着（前后对比，验证上面的顺序是否有效）
+    println!("[usb] WiFi 就绪后 HPRT={:#010x}", usb_hprt());
 
-    let instance = if VBUS_SWITCHED {
-        let mut vbus = Output::new(peripherals.GPIO4, Level::Low, OutputConfig::default());
-        usb_host::init(Some(&mut vbus))
-    } else {
-        usb_host::init(None)
-    };
-    let mut host = OtgHost::new(instance);
-    let alloc = host.allocator();
-    println!("[usb] OTG host 已启动，等待手机插入");
+    // 跟踪上一次是否检测到设备，用于在「拔出」那一刻做一次端口清理
+    let mut was_connected = false;
+    // 轮询计数，仅用于周期性心跳日志
+    let mut poll_count: u32 = 0;
 
     loop {
-        match host.wait_for_device_event().await {
-            DeviceEvent::Connected(speed) => {
-                println!("[usb] 设备插入，速率 {:?}", speed);
-                let mut attempts = 0u32;
-                loop {
-                    match enumerate::enumerate_adb(&alloc).await {
-                        Ok(iface) => {
-                            let port = iface.hub_port;
-                            match run(&alloc, iface, &key).await {
-                                Ok(()) => break,
-                                Err(e) => println!("[adb] 会话结束：{}", e),
-                            }
-                            // 下游端口失效时重新拉起 hub 端口，再枚举一次
-                            attempts += 1;
-                            if attempts > 3 || port == 0 {
-                                break;
-                            }
-                            if let Err(e2) =
-                                enumerate::revive_hub_port(&alloc, enumerate::DEV_ADDR, port).await
-                            {
-                                println!("[usb] 重新拉起端口失败：{}", e2);
-                                break;
-                            }
-                            Timer::after(Duration::from_millis(300)).await;
-                        }
-                        Err(e) => {
-                            println!("[usb] 枚举失败：{}", e);
-                            // 频繁握手后 adbd 会短暂不稳（描述符/SET_CONFIGURATION 失败），
-                            // 多试几轮通常能恢复，别一次失败就放弃。
-                            attempts += 1;
-                            if attempts > 6 {
-                                break;
-                            }
-                            let _ = enumerate::revive_hub_port(
-                                &alloc,
-                                enumerate::DEV_ADDR,
-                                1,
-                            )
-                            .await;
-                            Timer::after(Duration::from_millis(600)).await;
-                        }
-                    }
-                }
+        // 【重要】端口复位、bus reset、等 ENABLED 这些**全部由驱动负责**：
+        // `wait_for_device_event()` 内部会在检测到连接后自动做完整的 bus reset
+        // （见 embassy-usb-synopsys-otg 的 host.rs，Connected 分支先调用
+        // `bus_reset()` 再等 PORT_EVENT_ENABLED）。
+        //
+        // 之前我在这里手动改 HPRT 做端口复位，结果把驱动状态机搞坏了：
+        // 端口看着 ena=1，但驱动内部的 port_waker / port_event 没被正确推进，
+        // 后面读描述符永远不返回 —— 现象就是「复位成功但枚举卡死」。
+        //
+        // 所以这里**只负责判断有没有设备**，复位交给驱动。
+        // 用 HPRT 轮询判「拔出」是安全的（只读，不改状态）。
+        let hprt = usb_hprt();
+        if hprt & 1 == 0 {
+            if was_connected {
+                println!("[usb] 设备已拔出，等待重新插入");
+                was_connected = false;
             }
-            DeviceEvent::Disconnected => println!("[usb] 设备拔出"),
-            DeviceEvent::Overcurrent => println!("[usb] VBUS 过流，检查 5V 供电"),
+            poll_count = poll_count.wrapping_add(1);
+            if poll_count % 10 == 0 {
+                println!("[usb] 轮询中 HPRT={:#010x} conn=0（等待插入）", hprt);
+            }
+            // 这里不能用 with_timeout 去取消 wait_for_device_event：
+            // 取消会把驱动登记的 waker 留在表里，反复几次驱动就卡死了。
+            // 改为「等事件」和「短睡」交替：每次只等一小会儿是安全的，
+            // 因为驱动把连接事件存在 port_event 原子变量里（Acquire 读），
+            // future 被 drop 不会丢事件。
+            Timer::after(Duration::from_millis(300)).await;
+            continue;
+        }
+        was_connected = true;
+
+        println!("[usb] 检测到设备 conn=1（HPRT={:#010x}），交给驱动做 bus reset", hprt);
+
+        // 让驱动完成 bus reset + 等 ENABLED，再开始枚举
+        match host.wait_for_device_event().await {
+            DeviceEvent::Connected(_speed) => {
+                println!("[usb] bus reset 完成，设备就绪");
+            }
+            DeviceEvent::Disconnected => {
+                println!("[usb] 设备在复位过程中被拔出");
+                was_connected = false;
+                continue;
+            }
+            DeviceEvent::Overcurrent => {
+                println!("[usb] VBUS 过流，检查供电");
+                Timer::after(Duration::from_secs(1)).await;
+                continue;
+            }
             _ => {}
         }
+
+        let mut attempts = 0u32;
+        loop {
+            match enumerate::enumerate_adb(&alloc).await {
+                Ok(iface) => {
+                    let port = iface.hub_port;
+                    match run(&alloc, iface, &key).await {
+                        Ok(()) => break,
+                        Err(e) => println!("[adb] 会话结束：{}", e),
+                    }
+                    // 设备已经拔掉了就别再对着空端口重试枚举，
+                    // 直接回外层等下一次插入（外层会先做端口复位）。
+                    if usb_hprt() & 1 == 0 {
+                        println!("[usb] 设备已不在，回到等待状态");
+                        break;
+                    }
+                    // 下游端口失效时重新拉起 hub 端口，再枚举一次
+                    attempts += 1;
+                    if attempts > 3 || port == 0 {
+                        break;
+                    }
+                    if let Err(e2) =
+                        enumerate::revive_hub_port(&alloc, enumerate::DEV_ADDR, port).await
+                    {
+                        println!("[usb] 重新拉起端口失败：{}", e2);
+                        break;
+                    }
+                    Timer::after(Duration::from_millis(300)).await;
+                }
+                Err(e) => {
+                    println!("[usb] 枚举失败：{}", e);
+                    // 频繁握手后 adbd 会短暂不稳（描述符/SET_CONFIGURATION 失败），
+                    // 多试几轮通常能恢复，别一次失败就放弃。
+                    attempts += 1;
+                    if attempts > 6 {
+                        break;
+                    }
+                    // 设备可能已经拔掉了，别再对着空端口反复折腾
+                    if usb_hprt() & 1 == 0 {
+                        println!("[usb] 枚举失败期间设备已拔出");
+                        was_connected = false;
+                        break;
+                    }
+                    // 【关键】重新插上手机后，hub 的下游端口状态还是旧的
+                    // （上一次的使能/复位标志），必须显式复位那个端口，
+                    // 否则新设备的事务在 hub 这一层就被挡住，
+                    // 现象就是 SET_CONFIGURATION 反复失败、必须重启板子。
+                    //
+                    // 这里对整个 hub 的所有端口做一遍复位，不依赖「记住端口号」：
+                    // 拔插后端口号可能变，盲扫一遍最省事（端口数很少，代价可忽略）。
+                    println!("[usb] 复位 hub 下游端口后重试枚举");
+                    let _ = enumerate::revive_all_hub_ports(&alloc).await;
+                    // 不要再调 wait_for_device_event()：设备一直连着时驱动
+                    // 不会重复发 Connected 事件，那个 await 会一直等下去。
+                    Timer::after(Duration::from_millis(400)).await;
+                }
+            }
+        }
+
+        // 会话结束后等设备真正拔掉，避免立刻又去枚举
         Timer::after(Duration::from_millis(500)).await;
     }
+}
+
+/// 直接读 DWC2 的 HPRT 寄存器（0x4004_0440）。
+/// bit0 = 当前连接，bit2 = 端口使能，bit17..18 = 速度。
+fn usb_hprt() -> u32 {
+    let base = esp_hal::peripherals::USB0::PTR as *const u32;
+    unsafe { core::ptr::read_volatile(base.add(0x440 / 4)) }
+}
+
+/// 读 DWC2 的 GSNPSID（0x40），正常应返回 0x4f54_xxxx，用于判断寄存器是否可访问。
+fn usb_gsnpsid() -> u32 {
+    let base = esp_hal::peripherals::USB0::PTR as *const u32;
+    unsafe { core::ptr::read_volatile(base.add(0x40 / 4)) }
 }
 
 /// 发送一个 ADB 包：24 字节头 + payload，遵循 AOSP 的两段式约定。
@@ -396,10 +491,32 @@ async fn run(
     let mut in_retry: u32 = 0;
     // 当前正在执行的命令名，仅用于日志
     let mut cur_cmd = alloc::string::String::from(BOOT_COMMAND);
+    // 当前命令的唯一 id（0 = 自检的 BOOT_COMMAND，不属于任何 Web 请求）
+    let mut cur_id: u32 = 0;
+    // 已走过的循环轮数。用来给「认证一直不通过」设上限，
+    // 否则手机不在时会无限空转，拔插永远感知不到。
+    let mut auth_rounds: u32 = 0;
 
     loop {
+        // 【每轮循环开头查设备】
+        //
+        // `conn=0` → 设备真拔了。但注意：**插着 hub 时拔手机，conn 不会变 0**
+        // （hub 本身还连着，根端口一直是 connected），所以这条只能兜住
+        // 「整个 hub 被拔掉」的情况。只拔手机的情况靠循环末尾的
+        // auth_rounds 计数（连续无数据）来检测。
+        if usb_hprt() & 1 == 0 {
+            return Err("设备已拔出（主循环检测）");
+        }
+
         // AOSP UsbConnection::Write 分两段：先 24 字节 amessage，再 payload。
         // 合并成一个 URB 会让 adbd 卡在等 payload。
+        //
+        // 注意：必须先记下「这一轮有没有发包」，再去 drain。
+        // 以前写成 `for .. in tx.drain(..)` 之后再判断 `!tx.is_empty()`，
+        // 那时 tx 已经被清空，条件恒为 false，导致「发完 CNXN 等 100ms」
+        // 这段延时从来没生效过 —— 手机刚 SET_CONFIGURATION 完立刻发 IN，
+        // 撞上端口切换窗口，第一次 IN 就 BadResponse。
+        let sent_this_round = !tx.is_empty();
         for pkt in tx.drain(..) {
             // 公钥包（A_AUTH + arg0=3 + 723 字节）单独标记，便于在日志里确认
             if pkt.len() > adb_wire::HEADER_LEN + 500 {
@@ -418,7 +535,7 @@ async fn run(
         // 发完 CNXN 后给 adbd 一点时间准备 token，并让 USB 总线安静下来
         // （刚做完 SET_CONFIGURATION + SET_ADDRESS，立刻发 IN 容易撞上端口
         // 切换窗口，表现就是第一次 IN 就 BadResponse、端口随即被 hub 失能）。
-        if in_retry == 0 && !tx.is_empty() {
+        if in_retry == 0 && sent_this_round {
             Timer::after(Duration::from_millis(100)).await;
         }
 
@@ -432,6 +549,13 @@ async fn run(
         .await
         {
             Err(_) => {
+                // 超时了先看设备还在不在 —— 这是「拔了再插没反应」的关键修复点。
+                // 手机被拔掉后 request_in 会一直超时，如果只在这里傻等重试，
+                // 主循环要 30 次（约 90 秒）才知道设备没了，而且期间反复重建
+                // IN 管道会留下脏状态，等再插回来也接不上。
+                if usb_hprt() & 1 == 0 {
+                    return Err("设备已拔出（IN 超时 + conn=0）");
+                }
                 // AOSP：私钥用尽后发公钥。部分 ROM 验签失败后不主动发新 token，
                 // 只能超时后自己补发，adbd 收到公钥才会弹授权框。
                 if let Some(pk) = session.pending_publickey() {
@@ -444,7 +568,8 @@ async fn run(
                 }
                 need_rebuild_in = true;
                 in_retry += 1;
-                if in_retry > 30 {
+                // 30 次太久，授权阶段设备一直 NAK 是正常的，但 15 次足够判断
+                if in_retry > 15 {
                     return Err("长时间无响应，重新枚举");
                 }
                 Timer::after(Duration::from_millis(30)).await;
@@ -470,8 +595,14 @@ async fn run(
                 if in_retry <= 3 || in_retry % 10 == 0 {
                     println!("[adb] bulk IN err={:?}（{}）", e, in_retry);
                 }
+                // bulk IN 报错最常见的原因就是设备被拔掉（通道被硬件中止）。
+                // 立刻确认 conn，掉了就干净退出，让外层重新走一遍端口复位 +
+                // 枚举流程，不要在这里反复重建管道留下脏状态。
+                if usb_hprt() & 1 == 0 {
+                    return Err("设备已拔出（IN 报错 + conn=0）");
+                }
                 need_rebuild_in = true;
-                if in_retry > 30 {
+                if in_retry > 15 {
                     return Err("USB IN 持续失败，设备可能已断开");
                 }
                 Timer::after(Duration::from_millis(20)).await;
@@ -496,7 +627,13 @@ async fn run(
 
         let (responses, finished) = session.feed(&usb_buf[..n])?;
         if !responses.is_empty() {
-            println!("[adb] 收到手机报文，生成 {} 个响应包", responses.len());
+            println!(
+                "[adb] 响应{}个 sig_sent={} pub_sent={} phase={:?}",
+                responses.len(),
+                session.signature_sent(),
+                session.publickey_sent(),
+                session.phase()
+            );
         } else {
             println!("[adb] <- 已收 {} 字节，报文未完整，继续读", n);
         }
@@ -518,32 +655,67 @@ async fn run(
                 send_adb_packet!(out_pipe, pkt, mps_out as usize);
             }
 
-            // 结果回给 Web（超长截断，避免占满 RAM）
-            let mut res: bridge::Result = heapless::String::new();
-            let _ = res.push_str(shown);
-            let _ = bridge::RES_CH.try_send(res);
+            // 结果写进结果槽，带上命令 id，Web 端按 id 精确取
+            bridge::publish(cur_id, shown);
 
-            // 取下一条命令。队列空时等一会儿（期间让出 CPU），
-            // 但不要无限等：太久没命令就让会话自然结束、由外层重新枚举更干净。
-            let next = match embassy_time::with_timeout(
-                Duration::from_secs(120),
-                bridge::CMD_CH.receive(),
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(_) => {
-                    println!("[adb] 120 秒无新命令，结束会话");
-                    return Ok(());
+            // 取下一条命令。**不能一口气等 120 秒**：这期间用户很可能把手机
+            // 拔掉，那样我们会抱着一根已经失效的 pipe 空等两分钟，期间再插回来
+            // 也接不上。改成分段等待：每 500ms 醒一次，同时检查设备是否还在。
+            // （Channel::receive 被取消是安全的，不像 wait_for_device_event）
+            let mut waited_ms: u32 = 0;
+            let job = loop {
+                match embassy_time::with_timeout(
+                    Duration::from_millis(500),
+                    bridge::next_job(),
+                )
+                .await
+                {
+                    Ok(c) => break c,
+                    Err(_) => {
+                        waited_ms += 500;
+                        // 设备被拔掉 -> 立刻结束会话，让外层重新枚举
+                        if usb_hprt() & 1 == 0 {
+                            return Err("等命令期间设备被拔出");
+                        }
+                        if waited_ms >= 120_000 {
+                            println!("[adb] 120 秒无新命令，结束会话");
+                            return Ok(());
+                        }
+                    }
                 }
             };
 
             cur_cmd.clear();
-            let _ = cur_cmd.push_str(next.as_str());
+            let _ = cur_cmd.push_str(job.cmd.as_str());
+            cur_id = job.id;
+            println!("[adb] 执行下一条命令（id={}）：{}", cur_id, cur_cmd);
+            bridge::mark_running(cur_id);
             session.set_service(cur_cmd.as_str());
-            if let Some(open) = session.open_service() {
-                send_adb_packet!(out_pipe, open, mps_out as usize);
+            match session.open_service() {
+                Some(open) => {
+                    let arg0 = u32::from_le_bytes([open[4], open[5], open[6], open[7]]);
+                    println!("[adb] -> OPEN local_id={} payload={} 字节", arg0, open.len() - 24);
+                    send_adb_packet!(out_pipe, open, mps_out as usize);
+                }
+                None => {
+                    println!("[adb] open_service 返回 None（未认证？phase 异常），结束会话");
+                    return Err("无法发起新命令");
+                }
             }
+        }
+
+        // 统计「连续没收到任何数据」的轮数。
+        // 手机被拔掉后 bulk IN 会持续报错/超时（n 一直是 0），
+        // 这时 AUTH 循环不会自己退出，必须靠这个计数兜底。
+        // 收到真实数据就清零，正常会话不会被误杀。
+        if n == 0 {
+            auth_rounds = auth_rounds.saturating_add(1);
+            // 约 6 秒（每轮含超时+重建管道，粗算 200 轮）
+            if auth_rounds > 200 {
+                return Err("连续无数据，设备可能已拔出，重新枚举");
+            }
+        } else {
+            auth_rounds = 0;
         }
     }
 }
