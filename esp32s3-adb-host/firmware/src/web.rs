@@ -17,16 +17,36 @@ use embedded_io_async::Write;
 use heapless::String;
 
 use crate::bridge;
+use crate::println;
 
 #[embassy_executor::task]
 pub async fn web_task(stack: Stack<'static>) {
     let rx = mk_rx();
     let tx = mk_tx();
+    let mut n: u32 = 0;
+    println!("[web] HTTP 服务已启动，监听 0.0.0.0:80");
     loop {
         let mut sock = TcpSocket::new(stack, rx, tx);
         sock.set_timeout(Some(Duration::from_secs(30)));
-        if sock.accept(80).await.is_ok() {
-            let _ = serve(&mut sock).await;
+        // 【必须自己加超时】`TcpSocket::accept()` 内部是一个纯 poll_fn，**没有超时机制**
+        // （见 embassy-net tcp.rs:275），设了 set_timeout 也不生效，会一直 Pending。
+        // 所以包一层 with_timeout，既能周期打心跳证明任务活着，
+        // 又能定期重建 socket 清掉可能卡住的状态。
+        match embassy_time::with_timeout(Duration::from_secs(10), sock.accept(80)).await {
+            Ok(Ok(())) => {
+                n = n.wrapping_add(1);
+                println!("[web] #{} 已连接 {:?}", n, sock.remote_endpoint());
+                match serve(&mut sock).await {
+                    Ok(()) => println!("[web] #{} 响应完成", n),
+                    Err(()) => println!("[web] #{} 处理出错（请求不完整或写失败）", n),
+                }
+            }
+            Ok(Err(e)) => {
+                println!("[web] accept 错误: {:?}", e);
+            }
+            Err(_) => {
+                // 10 秒没人连，重建 socket 继续等
+            }
         }
         sock.abort();
     }
@@ -75,6 +95,8 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
             content_len = v.trim().parse().unwrap_or(0);
         }
     }
+
+    println!("[web] req {} {} (body {})", method, path, content_len);
 
     match (method, path) {
         ("GET", "/") => send_html(sock, INDEX_HTML).await,

@@ -11,25 +11,37 @@
 
 use crate::*;
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
 
-/// 整个上电周期内是否已经发过公钥。
-///
-/// **必须是全局的**：`run()` 每次重新枚举都会 new 一个 AdbHost，实例级的
-/// `publickey_sent` 会跟着重置。如果只用实例级标记，拔插一次就重发一次公钥，
-/// 手机屏幕就会再弹一次授权框 —— 用户体验很差，而且拔插几次能弹几次。
-/// 用全局标记保证「一次上电只弹一次」。
-static PUBKEY_SENT_GLOBAL: AtomicBool = AtomicBool::new(false);
-
-/// 允许重新触发一次公钥发送（用户点了「取消」之后想再试时用）。
-/// Web 控制台可以调这个，然后重新插拔手机即可再弹一次窗。
+/// 兼容旧调用：现在公钥按连接粒度控制（实例级 `publickey_sent`），
+/// 已不需要全局标记。保留这个函数只是为了让 `/reauth` 接口不用改。
 pub fn allow_reprompt_publickey() {
-    PUBKEY_SENT_GLOBAL.store(false, Ordering::Release);
+    // 空实现：每次新建 AdbHost 时 publickey_sent 本来就是 false，
+    // 拔插一次就会重新获得一次发送公钥的机会。
 }
 
-/// CNXN banner。裸 `host::` 不带 features 时部分 ROM 会直接断链，
-/// 但特性列表过长/含不认识项也可能被拒。先只声明最小的 `shell_v2,cmd`。
-const HOST_BANNER: &[u8] = b"host::features=shell_v2,cmd\0";
+/// CNXN banner。
+///
+/// **banner 必须尽量对齐 AOSP 的 host banner**。实测对比（同一台手机）：
+///   - PC adb 的 CNXN banner 长度 **286 字节**，一次被接受
+///   - 我们原来只发 `host::features=shell_v2,cmd`（28 字节），
+///     手机反复要求认证、永远验收不过
+///
+/// 原因：adbd 会解析 host 声明的 features 列表来决定走哪条握手分支。
+/// banner 过于简陋时，某些 ROM（实测小米/红米）会认为 host 能力不明，
+/// 不承认这次认证，于是无限索要 TOKEN。
+///
+/// 这里照抄 AOSP `adb/client/adb_client.cpp` 里 kHostFeatures 的内容。
+/// CNXN banner。
+///
+/// **必须与 AOSP 主机的 banner 尽量一致**。实测同一台 Redmi K50：
+///   - PC adb 的 banner 长 **286 字节**，CNXN→AUTH→SIGNATURE→CNXN 一轮通过
+///   - 我们原来是 232 / 28 字节，手机永远回 TOKEN，认证不过
+///
+/// 这里逐项对齐 AOSP `adb/client/adb_client.cpp` 的 kHostFeatures。
+const HOST_BANNER: &[u8] = b"host::features=cmd,shell_v2,abb,abb_exec,\
+remount_shell,track_app,sendrecv_v2,sendrecv_v2_brotli,sendrecv_v2_lz4,\
+sendrecv_v2_zstd,sendrecv_v2_dry_run_send,devicetracker_proto_format,\
+delayed_ack,openscreen_mdns,devraw,fnv1a_64,libusb\0";
 
 pub trait TokenSigner {
     fn sign(&self, token: &[u8]) -> Result<Vec<u8>, &'static str>;
@@ -70,6 +82,23 @@ pub struct AdbHost<'a, S: TokenSigner> {
     publickey_sent: bool,
     /// 本轮 feed 刚发过公钥。
     pubkey_just_sent: bool,
+    /// 诊断用：上一次处理 TOKEN 时**进入前**的 (sig_sent, pub_sent)。
+    /// 固件侧读它打日志，用来判断公钥该发却没发时卡在哪个状态。
+    last_token_trace: Option<(bool, bool)>,
+    /// 诊断用：手机回的 CNXN 参数 (arg0=version, arg1=maxdata, banner 长度)
+    device_cnxn: Option<(u32, u32, usize)>,
+    /// 诊断用：最近一次 (token, 签名)，用于和 openssl 逐字节核验
+    last_sign_trace: Option<(Vec<u8>, Vec<u8>)>,
+    /// 下次收到 TOKEN 时是否应该回「公钥」而不是「签名」。
+    ///
+    /// AOSP 里这两个动作是**互斥**的：一个 TOKEN 只得到一个 AUTH 响应。
+    /// 只有私钥已用尽、需要请用户授权时才置位。
+    want_publickey: bool,
+    /// 本次连接内已收到多少个 TOKEN（认证轮次）。
+    /// 用来判断「手机验签一直不过」，从而改走发公钥的路径。
+    token_rounds: u32,
+    /// 诊断用：上一条 AUTH_SIGNATURE 报文的真实 encode 输出（前 24 字节头）。
+    last_packet_head: Option<Vec<u8>>,
 }
 
 impl<'a, S: TokenSigner> AdbHost<'a, S> {
@@ -90,6 +119,12 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             signature_sent: false,
             publickey_sent: false,
             pubkey_just_sent: false,
+            last_token_trace: None,
+            device_cnxn: None,
+            last_sign_trace: None,
+            want_publickey: false,
+            token_rounds: 0,
+            last_packet_head: None,
         }
     }
 
@@ -145,6 +180,21 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
     /// 诊断用：是否已发过公钥
     pub fn publickey_sent(&self) -> bool {
         self.publickey_sent
+    }
+
+    /// 诊断用：取走上一次 TOKEN 处理前的状态快照
+    pub fn take_token_trace(&mut self) -> Option<(bool, bool)> {
+        self.last_token_trace.take()
+    }
+
+    /// 诊断用：取走最近一次 (token, 签名)
+    pub fn take_sign_trace(&mut self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.last_sign_trace.take()
+    }
+
+    /// 诊断用：取走最近一次实发签名报文的前 24 字节头
+    pub fn take_packet_head(&mut self) -> Option<Vec<u8>> {
+        self.last_packet_head.take()
     }
 
     /// 连接建立后第一个要发的包：CNXN(host banner)。
@@ -220,24 +270,28 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     if data.len() != TOKEN_SIZE {
                         continue;
                     }
-                    // 每次收到 TOKEN 都用它重新签名。adbd 验的是「最近一次发出去的
-                    // token」，复用旧签名必然失败。
+                    // 【协议要求：一个 TOKEN 只能回一个 AUTH 包】
+                    //
+                    // AOSP `daemon/auth.cpp` 的 send_auth_response() 逻辑：
+                    //   - 有可用私钥 → 回 AUTH_SIGNATURE（一个，仅此而已）
+                    //   - 私钥已用尽 → 回 AUTH_RSAPUBLICKEY（一个）
+                    // 两者**互斥**，绝不能在同一个 TOKEN 的响应里既发签名又发公钥。
+                    //
+                    // 之前写成「先 push 签名，再 push 公钥」，两个包一起发出去，
+                    // adbd 会把公钥当成对「下一个 TOKEN」的响应，认证状态机直接
+                    // 错乱 —— 表现就是无限索要 TOKEN、每次插入都弹授权框。
+                    //
+                    // 正确流程（与 PC adb 完全一致）：
+                    //   收 TOKEN → 回签名 → 等手机回 CNXN（认证成功，结束）
+                    //   若手机又发 TOKEN（说明验签没通过）→ 再回签名
+                    //   只有在「明确要发公钥」的那一次，才只发公钥
                     let sig = self.signer.sign(&data)?;
-                    out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
+                    self.last_token_trace = Some((self.signature_sent, self.publickey_sent));
+                    self.last_sign_trace = Some((data.clone(), sig.clone()));
 
-                    // 公钥**整个上电周期只发一次**。
-                    //
-                    // AOSP 语义：私钥用尽后发一次 RSAPUBLICKEY，adbd 把它交给
-                    // framework 弹「允许 USB 调试」。用户不点就是拒绝了，
-                    // 主机不该反复重发 —— 那样手机屏幕会无限弹同一个窗口
-                    // （实测：每隔几轮补发一次，手机上弹窗连环出现，根本没法点）。
-                    //
-                    // 用全局标记而不是实例标记：`run()` 每次重新枚举都会新建
-                    // AdbHost，实例级标记会重置，导致拔插一次就重弹一次。
-                    if self.signature_sent
-                        && !self.publickey_sent
-                        && !PUBKEY_SENT_GLOBAL.swap(true, Ordering::AcqRel)
-                    {
+                    if self.want_publickey {
+                        // 这一轮只发公钥，不发签名
+                        self.want_publickey = false;
                         self.publickey_sent = true;
                         self.pubkey_just_sent = true;
                         out.push(packet(
@@ -246,11 +300,37 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                             0,
                             &self.pubkey_payload,
                         ));
+                    } else {
+                        // 常规情况：只回签名
+                        let p = packet(A_AUTH, AUTH_SIGNATURE, 0, &sig);
+                        self.last_packet_head = Some(p[..24.min(p.len())].to_vec());
+                        out.push(p);
                     }
                     self.signature_sent = true;
+                    // 【关键：连续两轮 TOKEN 说明验签没过，下一轮改发公钥】
+                    //
+                    // 死锁场景：手机不认我们的签名，每收到签名就立刻回一个新
+                    // TOKEN。这样 IN 永远成功、永远不超时，固件侧
+                    // `pending_publickey()` 的超时分支根本进不去，
+                    // 公钥一辈子发不出来，而 adbd 又在等公钥 → 无限循环。
+                    //
+                    // AOSP 的规则是：私钥继续用；但如果同一连接内已经签过名、
+                    // 手机仍在索要 TOKEN，就该走「发公钥请用户授权」这条路。
+                    // 这里用 token_rounds 计数实现：第 2 轮 TOKEN 起置位
+                    // want_publickey，第 3 轮把公钥发出去。
+                    self.token_rounds = self.token_rounds.saturating_add(1);
+                    if self.token_rounds >= 2 && !self.publickey_sent {
+                        self.want_publickey = true;
+                    }
                 }
 
                 A_CNXN if self.phase == Phase::WaitCnxn => {
+                    // 认证成功，清掉计数
+                    self.token_rounds = 0;
+                    // 记录手机回的 CNXN 参数，便于排查「为什么还在要求授权」。
+                    // adbd 只有在认出我们这把 key 之后才会回 CNXN；
+                    // 一直回 TOKEN 说明它没在 adb_keys 里找到匹配项。
+                    self.device_cnxn = Some((arg0, arg1, data.len()));
                     out.push(self.begin_service());
                 }
 

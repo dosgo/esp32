@@ -16,14 +16,16 @@ fn cnxn_header_matches_aosp_layout() {
     )
     .unwrap();
 
-    // command "CNXN" | version | max_payload | len=7 | check=562 | magic
+    // command "CNXN" | version | max_payload | len=7 | check=0 | magic
     // version = 0x01000001（skip checksum，对齐 AOSP 2017 起的行为）
+    // skip 模式下 data_check 必须是 0 —— 填真实字节和会让严格实现的 adbd
+    // 直接丢弃报文（签名完全正确却永远认证不过，就是踩了这个）。
     let expected_header: [u8; 24] = [
         0x43, 0x4e, 0x58, 0x4e, // 0x4e584e43 LE = "CNXN"
         0x01, 0x00, 0x00, 0x01, // 0x01000001 LE
         0x00, 0x10, 0x00, 0x00, // 4096 LE
         0x07, 0x00, 0x00, 0x00, // payload length
-        0x32, 0x02, 0x00, 0x00, // 562 = 'h'+'o'+'s'+'t'+':'+':'+0
+        0x00, 0x00, 0x00, 0x00, // data_check = 0（skip checksum）
         0xbc, 0xb1, 0xa7, 0xb1, // command ^ 0xffffffff LE
     ];
     assert_eq!(&buf[..24], &expected_header);
