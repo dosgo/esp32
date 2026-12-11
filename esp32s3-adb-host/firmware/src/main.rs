@@ -36,8 +36,8 @@ use alloc::{vec, vec::Vec};
 use embassy_net::{Config as NetConfig, Runner, Stack, StackResources};
 use embassy_time::{Duration, Timer};
 use embassy_usb_driver::{
+    host::{pipe, DeviceEvent, UsbHostAllocator, UsbHostController, UsbPipe},
     Direction, EndpointAddress, EndpointInfo, EndpointType,
-    host::{DeviceEvent, UsbHostAllocator, UsbHostController, UsbPipe, pipe},
 };
 use embassy_usb_synopsys_otg::host::OtgHost;
 use esp_backtrace as _;
@@ -105,11 +105,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // esp-hal 的 Usb guard：打开 USB0 外设时钟并解除复位。
     // 必须在 usb_host::init() 之前创建，且保持存活到程序结束（main -> ! 不会 drop），
     // 否则 DWC2 寄存器不可访问，host 驱动会永远等不到设备连接事件。
-    let _usb_clock_guard = esp_hal::otg_fs::Usb::new(
-        peripherals.USB0,
-        peripherals.GPIO20,
-        peripherals.GPIO19,
-    );
+    let _usb_clock_guard =
+        esp_hal::otg_fs::Usb::new(peripherals.USB0, peripherals.GPIO20, peripherals.GPIO19);
 
     println!("=== ESP32-S3 ADB host + Web 控制台 ===");
 
@@ -129,7 +126,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // host 必须活到程序结束：它持有 DWC2 的通道状态和 Waker 列表。
     // 现在主循环只靠 HPRT 轮询，不再调用 host 的方法，但绝不能 drop。
     let _ = &mut host;
-    println!("[usb] OTG host 已启动，HPRT={:#010x} GSNPSID={:#010x}", usb_hprt(), usb_gsnpsid());
+    println!(
+        "[usb] OTG host 已启动，HPRT={:#010x} GSNPSID={:#010x}",
+        usb_hprt(),
+        usb_gsnpsid()
+    );
     println!("[usb] 等待手机插入");
     if usb_hprt() & 1 == 0 {
         println!("[usb] 提示：HPRT.conn=0 —— 手机侧 VBUS 可能没供电，");
@@ -145,7 +146,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         .with_auth_method(AuthenticationMethod::Wpa2Personal)
         .with_max_connections(4);
 
-    let radio_cfg = ControllerConfig::default().with_initial_config(WifiConfig::AccessPoint(ap_config));
+    let radio_cfg =
+        ControllerConfig::default().with_initial_config(WifiConfig::AccessPoint(ap_config));
     let (controller, interfaces) = match esp_radio::wifi::new(peripherals.WIFI, radio_cfg) {
         Ok(v) => v,
         Err(e) => {
@@ -211,6 +213,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // 跟踪上一次是否检测到设备，用于在「拔出」那一刻做一次端口清理
     let mut was_connected = false;
+    // 根设备（直连手机或 Hub）是否已经由驱动完成过 bus reset。只拔插 Hub
+    // 下游手机时根 Hub 不会产生新的 Connected 事件，不能再次 await 它。
+    let mut root_initialized = false;
+    let mut root_mps = None;
     // 轮询计数，仅用于周期性心跳日志
     let mut poll_count: u32 = 0;
 
@@ -228,6 +234,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         // 用 HPRT 轮询判「拔出」是安全的（只读，不改状态）。
         let hprt = usb_hprt();
         if hprt & 1 == 0 {
+            root_initialized = false;
             if was_connected {
                 println!("[usb] 设备已拔出，等待重新插入");
                 was_connected = false;
@@ -246,39 +253,54 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
         was_connected = true;
 
-        println!("[usb] 检测到设备 conn=1（HPRT={:#010x}），交给驱动做 bus reset", hprt);
+        // 快速拔插可能没采样到 conn=0，但重新插入后端口需重新使能。
+        if !root_initialized || hprt & (1 << 2) == 0 {
+            root_initialized = false;
+            root_mps = None;
+            println!(
+                "[usb] 检测到设备 conn=1（HPRT={:#010x}），交给驱动做 bus reset",
+                hprt
+            );
 
-        // 让驱动完成 bus reset + 等 ENABLED，再开始枚举
-        match host.wait_for_device_event().await {
-            DeviceEvent::Connected(_speed) => {
-                println!("[usb] bus reset 完成，设备就绪");
+            // 让驱动完成 bus reset + 等 ENABLED，再开始枚举。根 Hub 已经初始化后，
+            // 只拔插下游手机不会再触发这里的事件，后续轮次会直接复用 Hub。
+            match host.wait_for_device_event().await {
+                DeviceEvent::Connected(_speed) => {
+                    root_initialized = true;
+                    println!("[usb] bus reset 完成，设备就绪");
+                }
+                DeviceEvent::Disconnected => {
+                    println!("[usb] 设备在复位过程中被拔出");
+                    was_connected = false;
+                    continue;
+                }
+                DeviceEvent::Overcurrent => {
+                    println!("[usb] VBUS 过流，检查供电");
+                    Timer::after(Duration::from_secs(1)).await;
+                    continue;
+                }
+                _ => continue,
             }
-            DeviceEvent::Disconnected => {
-                println!("[usb] 设备在复位过程中被拔出");
-                was_connected = false;
-                continue;
-            }
-            DeviceEvent::Overcurrent => {
-                println!("[usb] VBUS 过流，检查供电");
-                Timer::after(Duration::from_secs(1)).await;
-                continue;
-            }
-            _ => {}
+        } else {
+            println!("[usb] 根设备仍在线，直接重扫下游设备");
         }
 
         let mut attempts = 0u32;
         loop {
-            match enumerate::enumerate_adb(&alloc).await {
+            match enumerate::enumerate_adb(&alloc, &mut root_mps).await {
                 Ok(iface) => {
                     let port = iface.hub_port;
-                    match run(&alloc, iface, &key).await {
+                    let run_result = run(&alloc, iface, root_mps, &key).await;
+                    bridge::set_ready(false);
+                    match run_result {
                         Ok(()) => break,
                         Err(e) => println!("[adb] 会话结束：{}", e),
                     }
                     // 设备已经拔掉了就别再对着空端口重试枚举，
                     // 直接回外层等下一次插入（外层会先做端口复位）。
-                    if usb_hprt() & 1 == 0 {
+                    if !usb_root_active() {
                         println!("[usb] 设备已不在，回到等待状态");
+                        root_initialized = false;
                         break;
                     }
                     // 下游端口失效时重新拉起 hub 端口，再枚举一次
@@ -303,9 +325,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         break;
                     }
                     // 设备可能已经拔掉了，别再对着空端口反复折腾
-                    if usb_hprt() & 1 == 0 {
+                    if !usb_root_active() {
                         println!("[usb] 枚举失败期间设备已拔出");
                         was_connected = false;
+                        root_initialized = false;
                         break;
                     }
                     // 【关键】重新插上手机后，hub 的下游端口状态还是旧的
@@ -324,7 +347,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             }
         }
 
-        // 会话结束后等设备真正拔掉，避免立刻又去枚举
+        // 根 Hub 保持在线时，稍后继续扫描下游端口。
         Timer::after(Duration::from_millis(500)).await;
     }
 }
@@ -334,6 +357,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 fn usb_hprt() -> u32 {
     let base = esp_hal::peripherals::USB0::PTR as *const u32;
     unsafe { core::ptr::read_volatile(base.add(0x440 / 4)) }
+}
+
+fn usb_root_active() -> bool {
+    const CONNECTED_AND_ENABLED: u32 = (1 << 0) | (1 << 2);
+    usb_hprt() & CONNECTED_AND_ENABLED == CONNECTED_AND_ENABLED
 }
 
 /// 读 DWC2 的 GSNPSID（0x40），正常应返回 0x4f54_xxxx，用于判断寄存器是否可访问。
@@ -435,11 +463,11 @@ async fn dhcp_task(stack: Stack<'static>) {
 async fn run(
     alloc: &impl UsbHostAllocator<'static>,
     iface: enumerate::AdbInterface,
+    hub_mps: Option<u16>,
     key: &adbkey::AdbKey,
 ) -> Result<(), &'static str> {
     let dev_addr = iface.dev_addr;
-    // hub 端口号仅用于枚举阶段，run() 内部不直接使用（端口失效由外层重枚举处理）。
-    let _hub_port = iface.hub_port;
+    let hub_port = iface.hub_port;
 
     let (addr_in, mps_in) = iface.ep_in.ok_or("缺少 bulk IN 端点")?;
     let (addr_out, mps_out) = iface.ep_out.ok_or("缺少 bulk OUT 端点")?;
@@ -469,11 +497,8 @@ async fn run(
     );
 
     // 初始命令用 BOOT_COMMAND（仅用于握手后自检），之后每条命令都从队列取。
-    let mut session = adb_wire::session::AdbHost::new(
-        key,
-        include_bytes!("../keys/adbkey.pub"),
-        BOOT_COMMAND,
-    );
+    let mut session =
+        adb_wire::session::AdbHost::new(key, include_bytes!("../keys/adbkey.pub"), BOOT_COMMAND);
     // 自检：确认内嵌公钥完整（总长与首字节），排查编译期内容异常。
     {
         let pk: &[u8] = include_bytes!("../keys/adbkey.pub");
@@ -504,7 +529,7 @@ async fn run(
         // （hub 本身还连着，根端口一直是 connected），所以这条只能兜住
         // 「整个 hub 被拔掉」的情况。只拔手机的情况靠循环末尾的
         // auth_rounds 计数（连续无数据）来检测。
-        if usb_hprt() & 1 == 0 {
+        if !usb_root_active() {
             return Err("设备已拔出（主循环检测）");
         }
 
@@ -543,7 +568,11 @@ async fn run(
         // 所以必须加超时；但超时取消会破坏通道状态，一旦超时就重建 IN 管道。
         let mut need_rebuild_in = false;
         let n = match embassy_time::with_timeout(
-            Duration::from_millis(if session.awaiting_second_token() { 1200 } else { 3000 }),
+            Duration::from_millis(if session.awaiting_second_token() {
+                1200
+            } else {
+                3000
+            }),
             in_pipe.request_in(&mut usb_buf),
         )
         .await
@@ -656,30 +685,35 @@ async fn run(
             }
 
             // 结果写进结果槽，带上命令 id，Web 端按 id 精确取
-            bridge::publish(cur_id, shown);
+            if cur_id != 0 {
+                bridge::publish(cur_id, shown);
+            }
 
-            // 取下一条命令。**不能一口气等 120 秒**：这期间用户很可能把手机
-            // 拔掉，那样我们会抱着一根已经失效的 pipe 空等两分钟，期间再插回来
-            // 也接不上。改成分段等待：每 500ms 醒一次，同时检查设备是否还在。
-            // （Channel::receive 被取消是安全的，不像 wait_for_device_event）
-            let mut waited_ms: u32 = 0;
+            // 空闲时每 500ms 检查一次物理连接，保持健康的会话可用。
             let job = loop {
-                match embassy_time::with_timeout(
-                    Duration::from_millis(500),
-                    bridge::next_job(),
-                )
-                .await
+                match embassy_time::with_timeout(Duration::from_millis(500), bridge::next_job())
+                    .await
                 {
                     Ok(c) => break c,
                     Err(_) => {
-                        waited_ms += 500;
                         // 设备被拔掉 -> 立刻结束会话，让外层重新枚举
-                        if usb_hprt() & 1 == 0 {
+                        if !usb_root_active() {
                             return Err("等命令期间设备被拔出");
                         }
-                        if waited_ms >= 120_000 {
-                            println!("[adb] 120 秒无新命令，结束会话");
-                            return Ok(());
+                        // 根端口若是 Hub，手机拔掉时 HPRT.conn 仍为 1；直接查询
+                        // 下游端口，拔插后结束旧会话并进入重枚举。
+                        if hub_port != 0 {
+                            match enumerate::hub_port_connected(
+                                alloc,
+                                hub_mps.ok_or("缺少 Hub 控制端点信息")?,
+                                hub_port,
+                            )
+                            .await
+                            {
+                                Ok(false) => return Err("Hub 下游手机已拔出"),
+                                Ok(true) => {}
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
@@ -694,7 +728,11 @@ async fn run(
             match session.open_service() {
                 Some(open) => {
                     let arg0 = u32::from_le_bytes([open[4], open[5], open[6], open[7]]);
-                    println!("[adb] -> OPEN local_id={} payload={} 字节", arg0, open.len() - 24);
+                    println!(
+                        "[adb] -> OPEN local_id={} payload={} 字节",
+                        arg0,
+                        open.len() - 24
+                    );
                     send_adb_packet!(out_pipe, open, mps_out as usize);
                 }
                 None => {

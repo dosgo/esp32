@@ -27,8 +27,6 @@ pub fn allow_reprompt_publickey() {
     PUBKEY_SENT_GLOBAL.store(false, Ordering::Release);
 }
 
-const LOCAL_ID: u32 = 1;
-
 /// CNXN banner。裸 `host::` 不带 features 时部分 ROM 会直接断链，
 /// 但特性列表过长/含不认识项也可能被拒。先只声明最小的 `shell_v2,cmd`。
 const HOST_BANNER: &[u8] = b"host::features=shell_v2,cmd\0";
@@ -59,6 +57,10 @@ pub struct AdbHost<'a, S: TokenSigner> {
     /// 当前要执行的 shell 命令（每次 OPEN 前由 `set_service` 更新）
     service: Vec<u8>,
     phase: Phase,
+    /// 当前 shell 流的 host local id。每次 OPEN 都递增，避免上一条命令迟到的
+    /// WRTE/CLSE 被误当成新命令的响应。
+    local_id: u32,
+    next_local_id: u32,
     remote_id: u32,
     shell_out: Vec<u8>,
     /// 是否已经回过 A_AUTH(SIGNATURE)。
@@ -81,6 +83,8 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             pubkey_payload,
             service: service.as_bytes().to_vec(),
             phase: Phase::WaitCnxn,
+            local_id: 0,
+            next_local_id: 1,
             remote_id: 0,
             shell_out: Vec::new(),
             signature_sent: false,
@@ -104,9 +108,15 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
 
     /// 直接生成一条 OPEN（已认证过的连接上执行新命令时用）。
     pub fn open_service(&mut self) -> Option<Vec<u8>> {
-        if !self.is_authenticated() {
+        if self.phase != Phase::Idle {
             return None;
         }
+        Some(self.begin_service())
+    }
+
+    fn begin_service(&mut self) -> Vec<u8> {
+        self.local_id = self.next_local_id;
+        self.next_local_id = self.next_local_id.wrapping_add(1).max(1);
         self.remote_id = 0;
         self.shell_out.clear();
         self.phase = Phase::WaitOkay;
@@ -114,7 +124,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         svc.extend_from_slice(b"shell:");
         svc.extend_from_slice(&self.service);
         svc.push(0);
-        Some(packet(A_OPEN, LOCAL_ID, 0, &svc))
+        packet(A_OPEN, self.local_id, 0, &svc)
     }
 
     /// 是否已完成认证（可以自由发 OPEN）。
@@ -199,7 +209,7 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     return Err("ADB 报文解析失败");
                 }
             };
-            let (command, arg0, _arg1, data, used) = match parsed {
+            let (command, arg0, arg1, data, used) = match parsed {
                 Some(v) => v,
                 None => break,
             };
@@ -241,32 +251,35 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                 }
 
                 A_CNXN if self.phase == Phase::WaitCnxn => {
-                    self.phase = Phase::WaitOkay;
-                    let mut svc = Vec::with_capacity(self.service.len() + 7);
-                    svc.extend_from_slice(b"shell:");
-                    svc.extend_from_slice(&self.service);
-                    svc.push(0);
-                    out.push(packet(A_OPEN, LOCAL_ID, 0, &svc));
+                    out.push(self.begin_service());
                 }
 
-                A_OKAY if self.phase == Phase::WaitOkay => {
+                A_OKAY if self.phase == Phase::WaitOkay && arg0 != 0 && arg1 == self.local_id => {
                     // device 回的 OKAY: arg0 = 它的 remote id, arg1 = 我们的 local id
                     self.remote_id = arg0;
                     self.phase = Phase::Receiving;
                 }
 
-                A_WRTE => {
+                A_WRTE
+                    if self.phase == Phase::Receiving
+                        && arg0 == self.remote_id
+                        && arg1 == self.local_id =>
+                {
                     self.shell_out.extend_from_slice(&data);
                     // 每个 WRTE 都要回 OKAY，否则 adbd 会因为流控停发
-                    out.push(packet(A_OKAY, LOCAL_ID, self.remote_id, &[]));
+                    out.push(packet(A_OKAY, self.local_id, self.remote_id, &[]));
                 }
 
-                A_CLSE => {
+                A_CLSE
+                    if matches!(self.phase, Phase::WaitOkay | Phase::Receiving)
+                        && arg1 == self.local_id
+                        && (self.remote_id == 0 || arg0 == self.remote_id) =>
+                {
                     // 命令结束。回到 Idle 等待下一条命令，而不是把整个会话判死，
                     // 这样一条 USB 连接上可以连续执行任意多条 shell。
                     self.phase = Phase::Idle;
                     finished = Some(core::mem::take(&mut self.shell_out));
-                    out.push(packet(A_CLSE, LOCAL_ID, self.remote_id, &[]));
+                    out.push(packet(A_CLSE, self.local_id, arg0, &[]));
                 }
 
                 _ => {}

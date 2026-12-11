@@ -16,7 +16,16 @@ impl TokenSigner for FakeSigner {
 
 fn pkt(command: u32, arg0: u32, arg1: u32, data: &[u8]) -> Vec<u8> {
     let mut buf = vec![0u8; HEADER_LEN + data.len()];
-    let n = encode(Message { command, arg0, arg1, data }, &mut buf).unwrap();
+    let n = encode(
+        Message {
+            command,
+            arg0,
+            arg1,
+            data,
+        },
+        &mut buf,
+    )
+    .unwrap();
     buf.truncate(n);
     buf
 }
@@ -59,7 +68,12 @@ fn full_handshake_auth_open_write_close() {
 
     // 用户在手机上点了「一律允许」-> device 回 CNXN
     let (resp, _) = host
-        .feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::ro.product.model=Pixel\0"))
+        .feed(&pkt(
+            A_CNXN,
+            A_VERSION,
+            4096,
+            b"device::ro.product.model=Pixel\0",
+        ))
         .unwrap();
     assert_eq!(host.phase(), Phase::WaitOkay);
     assert_eq!(resp.len(), 1);
@@ -111,11 +125,12 @@ fn second_command_reuses_authenticated_connection() {
     host.set_service("cmd_two");
     let open = host.open_service().expect("已认证应能发 OPEN");
     assert_eq!(msg(&open).data, b"shell:cmd_two\0");
+    let local2 = msg(&open).arg0;
     assert_eq!(host.phase(), Phase::WaitOkay);
 
-    host.feed(&pkt(A_OKAY, 9, 1, &[])).unwrap();
-    host.feed(&pkt(A_WRTE, 9, 1, b"out2\n")).unwrap();
-    let (_, fin) = host.feed(&pkt(A_CLSE, 9, 1, &[])).unwrap();
+    host.feed(&pkt(A_OKAY, 9, local2, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 9, local2, b"out2\n")).unwrap();
+    let (_, fin) = host.feed(&pkt(A_CLSE, 9, local2, &[])).unwrap();
     assert_eq!(fin.unwrap(), b"out2\n".to_vec());
 }
 
@@ -170,10 +185,44 @@ fn already_trusted_key_skips_auth_entirely() {
 fn multiple_wrte_packets_are_concatenated() {
     let signer = FakeSigner;
     let mut host = AdbHost::new(&signer, b"KEY", "id");
-    host.feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0")).unwrap();
+    host.feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0"))
+        .unwrap();
     host.feed(&pkt(A_OKAY, 7, 1, &[])).unwrap();
     host.feed(&pkt(A_WRTE, 7, 1, b"one\n")).unwrap();
     host.feed(&pkt(A_WRTE, 7, 1, b"two\n")).unwrap();
     let (_, fin) = host.feed(&pkt(A_CLSE, 7, 1, &[])).unwrap();
     assert_eq!(fin.unwrap(), b"one\ntwo\n".to_vec());
+}
+
+#[test]
+fn stale_packets_from_previous_command_are_ignored() {
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "first");
+
+    let (resp, _) = host
+        .feed(&pkt(A_CNXN, A_VERSION, 4096, b"device::\0"))
+        .unwrap();
+    let first_local = msg(&resp[0]).arg0;
+    host.feed(&pkt(A_OKAY, 7, first_local, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 7, first_local, b"old\n")).unwrap();
+    host.feed(&pkt(A_CLSE, 7, first_local, &[])).unwrap();
+
+    host.set_service("second");
+    let open = host.open_service().unwrap();
+    let second_local = msg(&open).arg0;
+    assert_ne!(first_local, second_local, "每条命令必须使用不同 local id");
+
+    // 上一条流迟到的数据和关闭包不能污染或结束第二条命令。
+    let (resp, fin) = host.feed(&pkt(A_WRTE, 7, first_local, b"stale\n")).unwrap();
+    assert!(resp.is_empty());
+    assert!(fin.is_none());
+    let (resp, fin) = host.feed(&pkt(A_CLSE, 7, first_local, &[])).unwrap();
+    assert!(resp.is_empty());
+    assert!(fin.is_none());
+
+    host.feed(&pkt(A_OKAY, 9, second_local, &[])).unwrap();
+    host.feed(&pkt(A_WRTE, 9, second_local, b"fresh\n"))
+        .unwrap();
+    let (_, fin) = host.feed(&pkt(A_CLSE, 9, second_local, &[])).unwrap();
+    assert_eq!(fin.unwrap(), b"fresh\n".to_vec());
 }

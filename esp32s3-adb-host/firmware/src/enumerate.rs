@@ -11,8 +11,8 @@
 use alloc::vec::Vec;
 use embassy_time::{Duration, Timer};
 use embassy_usb_driver::{
+    host::{pipe, UsbHostAllocator, UsbPipe},
     Direction, EndpointAddress, EndpointInfo, EndpointType,
-    host::{UsbHostAllocator, UsbPipe, pipe},
 };
 use embassy_usb_synopsys_otg::host::{Channel, OtgHostAllocator};
 use esp_println::println;
@@ -38,6 +38,7 @@ const FEAT_C_PORT_CONNECTION: u8 = 16;
 const ST_CONNECTION: u32 = 1 << 0;
 const ST_ENABLE: u32 = 1 << 1;
 const ST_RESET: u32 = 1 << 4;
+const ST_C_CONNECTION: u32 = 1 << 16;
 /// 复位完成变更位（仅在注释中引用，留作参考）
 #[allow(dead_code)]
 const ST_C_RESET: u32 = 1 << 20;
@@ -63,8 +64,14 @@ impl AdbInterface {
 
 fn get_descriptor(desc_type: u8, desc_index: u8, len: u16) -> [u8; 8] {
     [
-        0x80, 0x06, desc_index, desc_type, 0x00, 0x00,
-        (len & 0xFF) as u8, (len >> 8) as u8,
+        0x80,
+        0x06,
+        desc_index,
+        desc_type,
+        0x00,
+        0x00,
+        (len & 0xFF) as u8,
+        (len >> 8) as u8,
     ]
 }
 
@@ -83,12 +90,30 @@ fn get_hub_descriptor() -> [u8; 8] {
 
 fn get_port_status(port: u16) -> [u8; 8] {
     // 0xA3 = IN | CLASS | OTHER, wIndex = port, wLength = 4
-    [0xA3, REQ_GET_STATUS, 0x00, 0x00, port as u8, (port >> 8) as u8, 0x04, 0x00]
+    [
+        0xA3,
+        REQ_GET_STATUS,
+        0x00,
+        0x00,
+        port as u8,
+        (port >> 8) as u8,
+        0x04,
+        0x00,
+    ]
 }
 
 fn port_feature(req: u8, feature: u8, port: u16) -> [u8; 8] {
     // 0x23 = OUT | CLASS | OTHER, wValue = feature, wIndex = port
-    [0x23, req, feature, 0x00, port as u8, (port >> 8) as u8, 0x00, 0x00]
+    [
+        0x23,
+        req,
+        feature,
+        0x00,
+        port as u8,
+        (port >> 8) as u8,
+        0x00,
+        0x00,
+    ]
 }
 
 type CtrlPipe<'a> = Channel<'a, pipe::Control, pipe::InOut>;
@@ -180,7 +205,10 @@ async fn read_and_parse(pipe: &mut CtrlPipe<'_>) -> Result<(bool, AdbInterface),
                 } else {
                     println!(
                         "[usb] 接口 #{} class={:#04x} sub={:#04x} proto={:#04x} (非 ADB)",
-                        cfg[i + 2], class, sub, proto
+                        cfg[i + 2],
+                        class,
+                        sub,
+                        proto
                     );
                 }
             }
@@ -204,11 +232,22 @@ async fn read_and_parse(pipe: &mut CtrlPipe<'_>) -> Result<(bool, AdbInterface),
 }
 
 /// 枚举并激活 ADB 接口。`OtgHostAllocator` 是 Copy 的，按值传即可。
-pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface, &'static str> {
+pub async fn enumerate_adb(
+    alloc: &OtgHostAllocator<'_>,
+    root_mps: &mut Option<u16>,
+) -> Result<AdbInterface, &'static str> {
     Timer::after(Duration::from_millis(200)).await;
 
     // ---------- 阶段 1：根端口设备 ----------
-    let mps0 = assign_address(alloc, DEV_ADDR).await?;
+    // Hub 保持连接时，重扫下游仍应使用 Hub 已分配的地址。
+    let mps0 = match *root_mps {
+        Some(mps) => mps,
+        None => {
+            let mps = assign_address(alloc, DEV_ADDR).await?;
+            *root_mps = Some(mps);
+            mps
+        }
+    };
     let mut pipe: CtrlPipe<'_> = alloc
         .alloc_pipe::<pipe::Control, pipe::InOut>(DEV_ADDR, &ep0_info(mps0), None)
         .map_err(|_| "重新分配控制管道失败")?;
@@ -277,9 +316,18 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
 
     // 清位后重新确认设备仍在该端口（避免选到刚掉线的端口）
     let mut recheck = [0u8; 4];
-    if pipe.control_in(&get_port_status(port), &mut recheck).await.is_ok() {
+    if pipe
+        .control_in(&get_port_status(port), &mut recheck)
+        .await
+        .is_ok()
+    {
         let s = u32::from_le_bytes(recheck);
-        println!("[usb] 清位后 port {} status={:#010x} conn={}", port, s, s & 1);
+        println!(
+            "[usb] 清位后 port {} status={:#010x} conn={}",
+            port,
+            s,
+            s & 1
+        );
         if s & ST_CONNECTION == 0 {
             return Err("清位后端口已无设备，请重新插拔手机");
         }
@@ -298,7 +346,11 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
     for _ in 0..60 {
         Timer::after(Duration::from_millis(20)).await;
         let mut st = [0u8; 4];
-        if pipe.control_in(&get_port_status(port), &mut st).await.is_ok() {
+        if pipe
+            .control_in(&get_port_status(port), &mut st)
+            .await
+            .is_ok()
+        {
             let s = u32::from_le_bytes(st);
             last = s;
             if s & ST_ENABLE != 0 && s & ST_RESET == 0 {
@@ -317,7 +369,11 @@ pub async fn enumerate_adb(alloc: &OtgHostAllocator<'_>) -> Result<AdbInterface,
             .control_out(&port_feature(REQ_CLEAR_FEATURE, feat, port), &[])
             .await;
         let mut s = [0u8; 4];
-        if pipe.control_in(&get_port_status(port), &mut s).await.is_ok() {
+        if pipe
+            .control_in(&get_port_status(port), &mut s)
+            .await
+            .is_ok()
+        {
             println!(
                 "[usb] 清 {} 后 status={:#010x}",
                 name,
@@ -394,7 +450,11 @@ pub async fn revive_all_hub_ports(alloc: &OtgHostAllocator<'_>) -> Result<(), &'
         .map_err(|_| "分配 hub 控制管道失败")?;
 
     let mut hd = [0u8; 8];
-    if pipe.control_in(&get_hub_descriptor(), &mut hd).await.is_err() {
+    if pipe
+        .control_in(&get_hub_descriptor(), &mut hd)
+        .await
+        .is_err()
+    {
         return Err("读取 hub 描述符失败");
     }
     let ports = hd[2] as usize;
@@ -424,7 +484,11 @@ pub async fn revive_hub_port(
 
     // 读一次端口状态，确认 enable 位还在
     let mut st = [0u8; 4];
-    let status = if pipe.control_in(&get_port_status(port), &mut st).await.is_ok() {
+    let status = if pipe
+        .control_in(&get_port_status(port), &mut st)
+        .await
+        .is_ok()
+    {
         u32::from_le_bytes(st)
     } else {
         0
@@ -437,7 +501,7 @@ pub async fn revive_hub_port(
         status & 1
     );
 
-    if status & ST_ENABLE == 0 {
+    if status & ST_CONNECTION != 0 && status & ST_ENABLE == 0 {
         println!("[usb] 端口已失能，重新复位");
         let _ = pipe
             .control_out(&port_feature(REQ_SET_FEATURE, FEAT_PORT_RESET, port), &[])
@@ -445,7 +509,11 @@ pub async fn revive_hub_port(
         for _ in 0..40 {
             Timer::after(Duration::from_millis(20)).await;
             let mut s = [0u8; 4];
-            if pipe.control_in(&get_port_status(port), &mut s).await.is_ok() {
+            if pipe
+                .control_in(&get_port_status(port), &mut s)
+                .await
+                .is_ok()
+            {
                 let v = u32::from_le_bytes(s);
                 if v & ST_ENABLE != 0 {
                     break;
@@ -453,11 +521,35 @@ pub async fn revive_hub_port(
             }
         }
         let _ = pipe
-            .control_out(&port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_RESET, port), &[])
+            .control_out(
+                &port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_RESET, port),
+                &[],
+            )
             .await;
         let _ = pipe
-            .control_out(&port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_CONNECTION, port), &[])
+            .control_out(
+                &port_feature(REQ_CLEAR_FEATURE, FEAT_C_PORT_CONNECTION, port),
+                &[],
+            )
             .await;
     }
     Ok(())
+}
+
+/// 查询 Hub 下游端口当前是否仍有设备。根端口上的 Hub 不会随手机拔出而断开，
+/// 所以空闲等待命令时必须读端口状态，不能只看 DWC2 HPRT.conn。
+pub async fn hub_port_connected(
+    alloc: &impl UsbHostAllocator<'static>,
+    hub_mps: u16,
+    port: u16,
+) -> Result<bool, &'static str> {
+    let mut pipe = alloc
+        .alloc_pipe::<pipe::Control, pipe::InOut>(DEV_ADDR, &ep0_info(hub_mps), None)
+        .map_err(|_| "分配 hub 状态管道失败")?;
+    let mut st = [0u8; 4];
+    let n = pipe.control_in(&get_port_status(port), &mut st)
+        .await
+        .map_err(|_| "读取 hub 端口状态失败")?;
+    let mask = ST_CONNECTION | ST_ENABLE | ST_RESET | ST_C_CONNECTION;
+    Ok(n == st.len() && u32::from_le_bytes(st) & mask == (ST_CONNECTION | ST_ENABLE))
 }
