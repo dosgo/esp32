@@ -62,15 +62,11 @@ pub async fn run(stack: Stack<'static>) -> ! {
     };
 
     let mut buf = [0u8; BUF];
-    let mut pkt_count: u32 = 0;
     loop {
-        let (n, meta) = match sock.recv_from(&mut buf).await {
+        let (n, _meta) = match sock.recv_from(&mut buf).await {
             Ok(v) => v,
             Err(_) => continue,
         };
-        // 只统计 DHCP（67 端口）的包，不打印其它杂音
-        pkt_count = pkt_count.wrapping_add(1);
-        let _ = meta;
         let _ = handle(&mut sock, &buf[..n], &mut leaser).await;
     }
 }

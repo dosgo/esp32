@@ -114,17 +114,7 @@ pub fn encode(msg: Message<'_>, out: &mut [u8]) -> Result<usize, WireError> {
     put_u32(&mut out[4..8], msg.arg0);
     put_u32(&mut out[8..12], msg.arg1);
     put_u32(&mut out[12..16], msg.data.len() as u32);
-    // `data_check` 字段。
-    //
-    // 协议版本 0x01000001 叫 "skip checksum"：AOSP 明确规定主机必须把这个字段
-    // 填 0，adbd 也不校验。我们原来填的是真实字节和 —— 多数 adbd 会忽略，
-    // 但严格实现会因此丢弃整个报文（现象：签名内容完全正确，手机却一直回
-    // 新 TOKEN、永远认证不过）。
-    //
-    // 填 0 在两种版本下都安全：0x01000000（带 checksum）的 adbd 也不会因为
-    // checksum 不匹配而断开（AOSP 主机同样常在旧版本下写 0），
-    // 而 0x01000001 下这是唯一正确值。
-    put_u32(&mut out[16..20], 0);
+    put_u32(&mut out[16..20], checksum(msg.data));
     put_u32(&mut out[20..24], msg.command ^ 0xffff_ffff);
     out[HEADER_LEN..total].copy_from_slice(msg.data);
     Ok(total)

@@ -58,22 +58,13 @@ fn full_handshake_auth_open_write_close() {
     assert_eq!(msg(&resp[0]).data[0], 0x42);
     assert_eq!(host.phase(), Phase::WaitCnxn);
 
-    // 验签失败，device 再发一个 TOKEN —— **仍然只回签名**。
-    //
-    // 这是协议硬要求：一个 TOKEN 只对应一个 AUTH 响应。之前这里断言「回签名+公钥
-    // 两个包」，把公钥塞进同一轮响应里，adbd 会把公钥当成对下一个 TOKEN 的答复，
-    // 认证状态机错乱 → 无限索要 TOKEN、每次插拔都弹授权框。
+    // 验签失败，device 再发一个 TOKEN -> 这轮重签名并补发公钥
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x42; 20])).unwrap();
-    assert_eq!(resp.len(), 1, "第二次 TOKEN 也只回签名，不能带公钥");
+    assert_eq!(resp.len(), 2, "第二次 TOKEN 回签名 + 公钥");
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
-
-    // 手机不再发 TOKEN 时，主机超时后主动补发公钥（AOSP 语义）
-    let pk = host.pending_publickey().expect("超时后应能取到公钥包");
-    assert_eq!(msg(&pk).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
     // pubkey 必须以 NUL 结尾（adbd 按 C 字符串读）
-    assert_eq!(msg(&pk).data, b"PUBKEY esp32s3@local\0");
-    // 公钥只发一次
-    assert!(host.pending_publickey().is_none());
+    assert_eq!(msg(&resp[1]).data, b"PUBKEY esp32s3@local\0");
 
     // 用户在手机上点了「一律允许」-> device 回 CNXN
     let (resp, _) = host
@@ -162,25 +153,19 @@ fn auth_is_two_step_signature_then_public_key() {
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
     assert_eq!(msg(&resp[0]).data[0], 0x11);
 
-    // 第二次 TOKEN：**仍然只回签名**（协议要求一个 TOKEN 一个 AUTH 响应）
+    // 第二次 TOKEN：重签名（对应新 token）+ 补发公钥
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
-    assert_eq!(resp.len(), 1, "第二轮也只回签名，公钥不能挤进同一轮");
+    assert_eq!(resp.len(), 2);
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
     assert_eq!(msg(&resp[0]).data[0], 0x22, "必须用新 token 重签名");
+    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(msg(&resp[1]).data, b"KEY esp32s3@local\0");
 
-    // 第三轮 TOKEN：说明前两次签名都没验过，改走「发公钥请用户授权」。
-    // 这是必须的——否则手机不停发 TOKEN 会让 IN 永远不超时，
-    // 固件侧的超时补发分支永远进不去，公钥一辈子发不出来（死锁）。
+    // 第三次 TOKEN：继续重签名，但公钥不再重复发
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x33; 20])).unwrap();
-    assert_eq!(resp.len(), 1, "第三轮只发公钥，不能同时带签名");
-    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
-    assert_eq!(msg(&resp[0]).data, b"KEY esp32s3@local\0");
-
-    // 第四轮：公钥已发过，回到只回签名
-    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x44; 20])).unwrap();
     assert_eq!(resp.len(), 1);
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
-    assert!(host.pending_publickey().is_none(), "公钥只发一次");
+    assert_eq!(msg(&resp[0]).data[0], 0x33);
 
     assert_eq!(host.phase(), Phase::WaitCnxn);
 }

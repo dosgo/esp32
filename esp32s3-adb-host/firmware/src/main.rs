@@ -370,15 +370,14 @@ fn usb_gsnpsid() -> u32 {
     unsafe { core::ptr::read_volatile(base.add(0x40 / 4)) }
 }
 
-/// 发送一个 ADB 包：24 字节头 + payload。
+/// 发送一个 ADB 包：24 字节头 + payload，遵循 AOSP 的两段式约定。
 ///
-/// 两段式发送（先头后 payload），payload 按 MPS 分块 —— 这是必须的：
-/// 驱动的 `write_fifo` 一次性把整个 buffer 灌进 DWC2 TxFIFO，且**不检查
-/// 剩余空间**，超过 FIFO 深度的部分会被硬件静默丢弃。整包发送 700+ 字节
-/// 的公钥会被截断，adbd 收到残包什么都不做。
-///
-/// payload 长度是 MPS 整数倍时，总线上没有短包，FunctionFS 不会结束这次
-/// request，必须补一个 ZLP（256 字节签名 = 4×64 正好是这种情况）。
+/// 两个必须自己处理的细节：
+/// 1. embassy-usb-synopsys-otg 的 `write_fifo` 一次性把整个 buffer 灌进
+///    DWC2 的小 TxFIFO，不检查空间；几百字节的 SIGNATURE / RSAPUBLICKEY
+///    会溢出丢数据，所以 payload 必须按 MPS 分块。
+/// 2. payload 长度恰好是 MPS 整数倍时总线上没有短包，FunctionFS 不会结束
+///    request，adbd 会一直等 —— 必须补一个 ZLP（SIGNATURE 正好 256 字节）。
 macro_rules! send_adb_packet {
     ($out:expr, $pkt:expr, $mps:expr) => {{
         let pkt: &[u8] = &$pkt;
@@ -396,33 +395,29 @@ macro_rules! send_adb_packet {
             data.len(),
             (data.len() + mps - 1) / mps
         );
-        // AOSP UsbConnection::Write：先写 24 字节头，再写 payload。
+        // Go libadb 的写法：usb 必须分开发送 —— 先 24 字节头，再 payload。
         if let Err(e) = $out.request_out(hdr, true).await {
             println!("[adb] OUT(hdr) err={:?}", e);
             return Err("USB OUT 报文头发送失败");
         }
-        // payload 一次作为一个 USB transfer 发出，由驱动内部按 MPS 切成多个
-        // 物理包（DPID 在 transfer 内自动交替）。
+        // payload 必须**按 MPS 分块**发送。
         //
-        // 【为什么不能像以前那样“每 MPS 一个 request_out”】
-        // 每个 64 字节块正好等于 MPS，USB 层面是**满包**，不会结束 transfer。
-        // 分 4 次独立调用发出去，FunctionFS 看到的是 4 个“未结束”的碎片，
-        // 拼不出完整的 256 字节 payload → adbd 拿到的签名是残片 → 验签失败
-        // → 立刻回一个新 TOKEN（现象就是无限循环、每次插入都弹授权框）。
-        //
-        // 而用 openssl 验我们算出的签名是 Verified OK 的，所以问题只在传输层，
-        // 极具迷惑性。
-        //
-        // 大小约束：DWC2 TxFIFO 实测可用 1024 字节，我们最大报文是公钥
-        // (24+718=742)，一次写不会溢出。再大的报文需要按 FIFO 深度分块。
-        if !data.is_empty() {
-            if let Err(e) = $out.request_out(data, true).await {
-                println!("[adb] OUT(data {} 字节) err={:?}", data.len(), e);
+        // 驱动的 `write_fifo` 是把整个 buffer 一次性灌进 DWC2 TxFIFO，且完全
+        // 不检查 FIFO 剩余空间。FIFO 装满后多出来的字节会被静默丢弃。
+        // 723 字节的公钥远超 FIFO 深度，整包发必然残缺 —— adbd 拿到半截
+        // 公钥后既不解析也不弹窗，手机一声不响（本次最隐蔽的一个坑）。
+        // 每次只发一个 MPS（64B），FIFO 一定装得下。
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = core::cmp::min(off + mps, data.len());
+            if let Err(e) = $out.request_out(&data[off..end], true).await {
+                println!("[adb] OUT(data {}/{} @{}) err={:?}", end, data.len(), off, e);
                 return Err("USB OUT 负载发送失败");
             }
+            off = end;
         }
-        // payload 是 MPS 整数倍时总线上没有短包，FunctionFS 不会结束 request，
-        // 必须补 ZLP（签名 256B = 4×64 正是这种情况）。
+        // payload 长度是 MPS 整数倍时，总线上没有短包，adbd 的 FunctionFS
+        // 不会结束这次 request，必须补 ZLP（签名 256B = 4×64 正是这种情况）。
         if !data.is_empty() && data.len() % mps == 0 {
             if let Err(e) = $out.request_out(&[], true).await {
                 println!("[adb] OUT(zlp) err={:?}", e);
@@ -500,13 +495,6 @@ async fn run(
         "[adb] bulk 管道就绪 IN={:#04x} OUT={:#04x}",
         addr_in, addr_out
     );
-    // bulk 端点的 MPS 决定 ZLP 判定：payload 长度是 MPS 整数倍时必须补 ZLP。
-    // 高速设备通常是 512，全速是 64 —— 搞错了 ZLP 判定就会失效，
-    // adbd 的 FunctionFS 认为这次 request 没结束，一直等下去。
-    println!(
-        "[adb] bulk MPS: IN={} OUT={} 端点号 in={:#04x} out={:#04x}",
-        mps_in, mps_out, addr_in, addr_out
-    );
 
     // 初始命令用 BOOT_COMMAND（仅用于握手后自检），之后每条命令都从队列取。
     let mut session =
@@ -581,17 +569,7 @@ async fn run(
         let mut need_rebuild_in = false;
         let n = match embassy_time::with_timeout(
             Duration::from_millis(if session.awaiting_second_token() {
-                // 【关键时序】发完签名后只等 120ms 就主动补发公钥，
-                // 而不是死等第二个 TOKEN。
-                //
-                // AOSP adb 的做法（adb_auth_host.cpp）：回签名后最多等
-                // AUTH_TIMEOUT_MS(约 100ms)，等不到新 token 就直接发公钥。
-                // 因为 adbd 验签失败后**不保证**会再发一个 TOKEN ——
-                // 有些 ROM 只有在收到公钥时才会弹窗，等第二个 TOKEN 会白等。
-                //
-                // 以前这里写 1200ms，导致每次连接都要多等 1.2 秒，
-                // 用户感受就是「每次插入都要好久才能连上」。
-                120
+                1200
             } else {
                 3000
             }),
@@ -677,27 +655,6 @@ async fn run(
         }
 
         let (responses, finished) = session.feed(&usb_buf[..n])?;
-        if let Some((sig_before, pub_before)) = session.take_token_trace() {
-            println!(
-                "[auth] TOKEN 前状态 sig={} pub={} → 现在 sig={} pub={}",
-                sig_before,
-                pub_before,
-                session.signature_sent(),
-                session.publickey_sent()
-            );
-        }
-        // 打印完整 token 和签名，用于和 PC/openssl 逐字节核验
-        // 把真实的 encode 输出头 dump 出来（不是手工拼的），
-        // 用来和 PC adb 抓到的报文逐字段比对。
-        if let Some((_tok, _sig)) = session.take_sign_trace() {
-            if let Some(hdr) = session.take_packet_head() {
-                let mut h = alloc::string::String::new();
-                for b in hdr.iter() {
-                    let _ = core::fmt::Write::write_fmt(&mut h, format_args!("{:02x}", b));
-                }
-                println!("[auth] 实发 AUTH 签名包头={}", h);
-            }
-        }
         if !responses.is_empty() {
             println!(
                 "[adb] 响应{}个 sig_sent={} pub_sent={} phase={:?}",
