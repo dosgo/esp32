@@ -29,6 +29,7 @@ mod adb_wire;
 mod adbkey;
 mod bridge;
 mod enumerate;
+mod hotspot;
 mod net;
 mod usb_host;
 mod web;
@@ -197,6 +198,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     spawner.spawn(dhcp_task(stack).expect("spawn dhcp"));
     spawner.spawn(web::web_task(stack).expect("spawn http"));
     spawner.spawn(net_monitor_task(stack).expect("spawn net_monitor"));
+    spawner.spawn(hotspot::monitor_task().expect("spawn hotspot_monitor"));
 
     // ---------- ADB host ----------
     let key = match adbkey::AdbKey::from_der(include_bytes!("../keys/adbkey.der")) {
@@ -703,7 +705,8 @@ async fn run(
                 send_adb_packet!(out_pipe, pkt, mps_out as usize);
             }
 
-            // 结果写进结果槽，带上命令 id，Web 端按 id 精确取
+            // 结果写进结果槽，带上命令 id，Web 端按 id 精确取。
+            // 内部任务（热点监控）的结果走独立槽，Web 取不到，互不干扰。
             if cur_id != 0 {
                 bridge::publish(cur_id, shown);
             }
@@ -749,8 +752,14 @@ async fn run(
             cur_cmd.clear();
             let _ = cur_cmd.push_str(job.cmd.as_str());
             cur_id = job.id;
+            // 内部任务（热点监控）的 id 要写进独立槽，这样本轮结束时
+            // `bridge::publish` 能按 id 分辨该写哪个槽，不会污染 Web 的结果。
+            if job.internal {
+                bridge::mark_running_internal(cur_id);
+            } else {
+                bridge::mark_running(cur_id);
+            }
             println!("[adb] 执行下一条命令（id={}）：{}", cur_id, cur_cmd);
-            bridge::mark_running(cur_id);
             session.set_service(cur_cmd.as_str());
             match session.open_service() {
                 Some(open) => {

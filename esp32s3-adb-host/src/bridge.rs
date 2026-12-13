@@ -25,11 +25,16 @@ pub const RESULT_MAX: usize = 4096;
 
 pub type Cmd = String<CMD_MAX>;
 pub type Result = String<RESULT_MAX>;
+/// 内部任务（热点监控）的结果类型，比 Web 结果槽小很多。
+pub type InternalText = String<2048>;
 
 /// 队列里的一条命令：id + 命令原文
 pub struct Job {
     pub id: u32,
     pub cmd: Cmd,
+    /// true = 板子内部任务（热点监控）提交的，结果走 `INTERNAL` 槽，
+    /// 不占用 Web 的结果槽，避免和用户手动命令互相抢。
+    pub internal: bool,
 }
 
 /// 待执行命令队列（深度 4）
@@ -45,7 +50,7 @@ pub static CMD_CH: Channel<CriticalSectionRawMutex, Job, 4> = Channel::new();
 /// 用唯一 id 精确匹配就没有这个问题。
 pub static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// 执行状态。
+/// 板子内部任务的执行状态。
 /// 用临界区保护的静态变量而不是 Mutex<async>，因为 Web 侧只是快速读写，
 /// 不需要 await，用同步的 critical_section 更简单也不会卡 executor。
 pub struct Slot {
@@ -58,6 +63,21 @@ pub struct Slot {
 
 static SLOT_LOCK: critical_section::Mutex<core::cell::RefCell<Slot>> =
     critical_section::Mutex::new(core::cell::RefCell::new(Slot {
+        state: 0,
+        id: 0,
+        text: String::new(),
+    }));
+
+/// 内部任务（热点监控）专用结果槽，与上面的 Web 槽完全隔离。
+/// 内部命令的输出通常很短，2048 字节足够。
+pub struct InternalSlot {
+    pub state: u8,
+    pub id: u32,
+    pub text: InternalText,
+}
+
+static INTERNAL_LOCK: critical_section::Mutex<core::cell::RefCell<InternalSlot>> =
+    critical_section::Mutex::new(core::cell::RefCell::new(InternalSlot {
         state: 0,
         id: 0,
         text: String::new(),
@@ -80,6 +100,29 @@ pub fn is_ready() -> bool {
 
 /// Web 侧提交一条命令，返回分配的命令 id（0 表示队列满）。
 pub fn submit(cmd: &str) -> u32 {
+    submit_inner(cmd, false)
+}
+
+/// 板子内部任务提交命令（热点监控用）。结果写进 `INTERNAL` 槽，
+/// Web 的 `/result` 永远取不到它，两边互不干扰。
+///
+/// **提交时就占住内部槽**：`publish` 靠「INTERNAL 槽里有没有这个 id」
+/// 判断该写哪个槽，而 ADB 会话取到 job 之前有一个时间窗。若不提前占位，
+/// 结果可能落进 Web 槽，导致前端错位一格。
+pub fn submit_internal(cmd: &str) -> u32 {
+    let id = submit_inner(cmd, true);
+    if id != 0 {
+        critical_section::with(|cs| {
+            let mut s = INTERNAL_LOCK.borrow(cs).borrow_mut();
+            s.id = id;
+            s.state = 1;
+            s.text.clear();
+        });
+    }
+    id
+}
+
+fn submit_inner(cmd: &str, internal: bool) -> u32 {
     let mut s: Cmd = String::new();
     if s.push_str(cmd.trim()).is_err() {
         let cut = cmd.char_indices().take_while(|(i, _)| *i < CMD_MAX - 1).last();
@@ -88,7 +131,11 @@ pub fn submit(cmd: &str) -> u32 {
         let _ = s.push_str(&cmd[..end]);
     }
     let id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
-    let job = Job { id, cmd: s };
+    let job = Job {
+        id,
+        cmd: s,
+        internal,
+    };
     if CMD_CH.try_send(job).is_ok() {
         id
     } else {
@@ -111,8 +158,22 @@ pub fn mark_running(id: u32) {
     });
 }
 
-/// ADB 侧：写入结果
+/// ADB 侧：写入结果。内部命令进 `INTERNAL` 槽，Web 命令进正常槽。
 pub fn publish(id: u32, text: &str) {
+    // 先判断这条 id 是不是内部任务（内部任务发起时会把 id 写进 INTERNAL 槽）
+    let to_internal = critical_section::with(|cs| {
+        let s = INTERNAL_LOCK.borrow(cs).borrow();
+        s.id == id && (s.state == 1 || s.state == 2)
+    });
+    if to_internal {
+        critical_section::with(|cs| {
+            let mut s = INTERNAL_LOCK.borrow(cs).borrow_mut();
+            s.text.clear();
+            let _ = s.text.push_str(text);
+            s.state = 2;
+        });
+        return;
+    }
     critical_section::with(|cs| {
         let mut s = SLOT_LOCK.borrow(cs).borrow_mut();
         s.id = id;
@@ -120,6 +181,33 @@ pub fn publish(id: u32, text: &str) {
         let _ = s.text.push_str(text);
         s.state = 2;
     });
+}
+
+/// ADB 侧：内部任务开始执行
+pub fn mark_running_internal(id: u32) {
+    critical_section::with(|cs| {
+        let mut s = INTERNAL_LOCK.borrow(cs).borrow_mut();
+        s.state = 1;
+        s.id = id;
+        s.text.clear();
+    });
+}
+
+/// 内部任务：按 id 取结果，取走即清空。
+pub fn take_internal(id: u32) -> Option<String<2048>> {
+    critical_section::with(|cs| {
+        let mut s = INTERNAL_LOCK.borrow(cs).borrow_mut();
+        if s.state == 2 && s.id == id {
+            let mut out: String<2048> = String::new();
+            let _ = out.push_str(&s.text);
+            s.text.clear();
+            s.state = 0;
+            s.id = 0;
+            Some(out)
+        } else {
+            None
+        }
+    })
 }
 
 /// Web 侧：按命令 id 精确取结果，返回 (state, text)。

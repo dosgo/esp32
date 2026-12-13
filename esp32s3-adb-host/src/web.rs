@@ -18,6 +18,7 @@ use heapless::String;
 
 use crate::adb_wire;
 use crate::bridge;
+use crate::hotspot;
 
 #[embassy_executor::task]
 pub async fn web_task(stack: Stack<'static>) {
@@ -95,6 +96,23 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
             let body = status_json();
             send(sock, "200 OK", "application/json", body.as_bytes()).await
         }
+        ("GET", "/hotspot") => {
+            let body = hotspot_json();
+            send(sock, "200 OK", "application/json", body.as_bytes()).await
+        }
+        ("POST", path) if path.starts_with("/hotspot") => {
+            // 支持的参数：
+            //   auto=0|1     自动处理开关（未开时打开通话界面触发自动任务）
+            //   kick=1       立刻跑一轮检测（前端「立即检测」用）
+            if let Some(v) = grab_param(path, "auto") {
+                hotspot::HOTSPOT_AUTO
+                    .store(v.as_str() != "0", core::sync::atomic::Ordering::Relaxed);
+            }
+            // 让监控任务立刻跑一轮，前端不用等 30 秒周期
+            hotspot::HOTSPOT_KICK.store(true, core::sync::atomic::Ordering::Release);
+            let body = hotspot_json();
+            send(sock, "200 OK", "application/json", body.as_bytes()).await
+        }
         ("POST", "/adb") => {
             // body 可能已经跟着头一起读进来一部分
             let mut body: String<512> = String::new();
@@ -166,6 +184,19 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
     }
 }
 
+/// 从 `/xxx?a=1&b=2` 里取出某个参数的值（不做 URL 解码，仅供简单开关用）。
+fn grab_param(path: &str, key: &str) -> Option<String<80>> {
+    let mut pat: String<24> = String::new();
+    let _ = pat.push_str(key);
+    let _ = pat.push('=');
+    let idx = path.find(pat.as_str())?;
+    let rest = &path[idx + pat.len()..];
+    let end = rest.find('&').unwrap_or(rest.len());
+    let mut out: String<80> = String::new();
+    out.push_str(&rest[..end]).ok()?;
+    Some(out)
+}
+
 fn status_json() -> String<128> {
     let mut s: String<128> = String::new();
     let _ = write!(
@@ -176,6 +207,54 @@ fn status_json() -> String<128> {
         bridge::LAST_ERROR.load(core::sync::atomic::Ordering::Relaxed)
     );
     s
+}
+
+/// 热点状态。`on`=是否已开，`auto`=未开时是否自动打开通话界面，
+/// `state`=最近动作，`fixed`=自动触发次数，`msg`=简短说明。
+fn hotspot_json() -> String<640> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut s: String<640> = String::new();
+    let mut msg: String<192> = String::new();
+    let mut raw: String<256> = String::new();
+    hotspot::last_message_into(&mut msg);
+    hotspot::last_raw_into(&mut raw);
+    let _ = write!(
+        s,
+        "{{\"on\":{},\"auto\":{},\"state\":{},\"fixed\":{},\"checks\":{},\"msg\":\"",
+        hotspot::HOTSPOT_ON.load(Relaxed),
+        hotspot::HOTSPOT_AUTO.load(Relaxed),
+        hotspot::HOTSPOT_STATE.load(Relaxed),
+        hotspot::HOTSPOT_FIXED.load(Relaxed),
+        hotspot::HOTSPOT_CHECKS.load(Relaxed),
+    );
+    push_json_escaped_msg(&mut s, msg.as_str());
+    let _ = s.push_str("\",\"raw\":\"");
+    push_json_escaped_msg(&mut s, raw.as_str());
+    let _ = s.push_str("\"}");
+    s
+}
+
+/// 给 hotspot_json 用的转义（长度受限，与结果输出分开）。
+fn push_json_escaped_msg(out: &mut String<640>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                let _ = out.push_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.push_str("\\\\");
+            }
+            '\n' | '\r' | '\t' => {
+                let _ = out.push(' ');
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = out.push(' ');
+            }
+            c => {
+                let _ = out.push(c);
+            }
+        }
+    }
 }
 
 async fn send_html(sock: &mut TcpSocket<'_>, html: &str) -> Result<(), ()> {

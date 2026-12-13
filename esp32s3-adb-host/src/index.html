@@ -69,6 +69,16 @@
   <span class="stat" id="stat">连接中…</span>
 </div>
 
+<div class="panel" style="margin-bottom:12px">
+  <div class="row" style="align-items:center">
+    <label class="stat" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+      <input type="checkbox" id="hsauto" checked> 自动开热点
+    </label>
+    <button class="ghost" id="hscheck">检测热点</button>
+    <button class="ghost" id="hsopen">打开通话</button>
+  </div>
+</div>
+
 <div class="panel">
   <div class="row">
     <input type="text" id="cmd" placeholder="输入 shell 命令，回车执行"
@@ -206,6 +216,77 @@ $('reauth').onclick = async () => {
 
 poll();
 setInterval(poll, 3000);
+
+// ---------- 手机热点 ----------
+// 输出区里直接显示原始日志，和手动执行命令一样：先打印 `$ 命令`，再打印原始返回。
+const HS_DETECT = "cat /proc/net/dev | grep -oE '^[ ]*(ap0|swlan0):'";
+const HS_CALL = "am start -a android.intent.action.DIAL -f 0x10000000";
+
+// 用和 run() 完全一样的通道：POST /adb 提交，按 id 轮询 /result。
+// 这样输出就是手机的原始返回，不经过任何翻译。
+async function hsRun(cmd){
+  prompt(cmd);
+  try{
+    const r = await fetch('/adb', {method:'POST', body:cmd});
+    if (!r.ok){
+      line(await r.text() || ('HTTP ' + r.status), 'e');
+      return;
+    }
+    const id = (await r.json()).id || 0;
+    if (!id){ line('提交失败', 'e'); return; }
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline){
+      await new Promise(res => setTimeout(res, 300));
+      let j;
+      try{
+        j = await (await fetch('/result?id=' + id, {cache:'no-store'})).json();
+      }catch(e){ continue; }
+      if (j.state === 2 && j.id === id){
+        line((j.text || '').replace(/\n$/, '') || '(无输出)');
+        return;
+      }
+    }
+    line('等待结果超时', 'e');
+  }catch(e){
+    line('请求失败：' + e.message, 'e');
+  }
+}
+
+async function hsStatus(){
+  try{
+    const j = await (await fetch('/hotspot', {cache:'no-store'})).json();
+    $('hsauto').checked = !!j.auto;
+  }catch(e){}
+}
+
+$('hsauto').onchange = async () => {
+  const on = $('hsauto').checked;
+  try{
+    await fetch('/hotspot?auto=' + (on ? 1 : 0), {method:'POST'});
+    line('自动开热点 = ' + (on ? 'on' : 'off'), 'd');
+  }catch(e){ line('设置失败：' + e.message, 'e'); }
+};
+
+$('hscheck').onclick = async () => {
+  // 两件事都要做：
+  //   1) 在输出区打印一次原始检测命令的结果（和手动执行命令一模一样）
+  //   2) 通知后台立刻跑一轮 check_and_fix —— 热点没开就打开通话界面
+  // 之前只做了第 1 件，后台压根没被唤醒，所以点了也不会开热点。
+  await hsRun(HS_DETECT);
+  try{
+    await fetch('/hotspot?kick=1', {method:'POST'});
+    line('(已通知后台执行一轮自动处理)', 'd');
+  }catch(e){
+    line('触发后台失败：' + e.message, 'e');
+  }
+};
+$('hsopen').onclick = () => hsRun(HS_CALL);
+
+hsStatus();
+setInterval(hsStatus, 10000);
+
+hsPoll();
+setInterval(hsPoll, 5000);
 cmd.focus();
 </script>
 </body>
