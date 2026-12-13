@@ -58,13 +58,12 @@ fn full_handshake_auth_open_write_close() {
     assert_eq!(msg(&resp[0]).data[0], 0x42);
     assert_eq!(host.phase(), Phase::WaitCnxn);
 
-    // 验签失败，device 再发一个 TOKEN -> 这轮重签名并补发公钥
+    // 验签失败，device 再发一个 TOKEN -> 只回公钥（一个 TOKEN 一个 AUTH 应答）
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x42; 20])).unwrap();
-    assert_eq!(resp.len(), 2, "第二次 TOKEN 回签名 + 公钥");
-    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
-    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(resp.len(), 1, "第二次 TOKEN 只回公钥，不能再回签名");
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
     // pubkey 必须以 NUL 结尾（adbd 按 C 字符串读）
-    assert_eq!(msg(&resp[1]).data, b"PUBKEY esp32s3@local\0");
+    assert_eq!(msg(&resp[0]).data, b"PUBKEY esp32s3@local\0");
 
     // 用户在手机上点了「一律允许」-> device 回 CNXN
     let (resp, _) = host
@@ -153,13 +152,11 @@ fn auth_is_two_step_signature_then_public_key() {
     assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
     assert_eq!(msg(&resp[0]).data[0], 0x11);
 
-    // 第二次 TOKEN：重签名（对应新 token）+ 补发公钥
+    // 第二次 TOKEN：私钥已用尽，只发公钥，且绝不与签名同轮发出
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
-    assert_eq!(resp.len(), 2);
-    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE);
-    assert_eq!(msg(&resp[0]).data[0], 0x22, "必须用新 token 重签名");
-    assert_eq!(msg(&resp[1]).arg0, AUTH_RSAPUBLICKEY);
-    assert_eq!(msg(&resp[1]).data, b"KEY esp32s3@local\0");
+    assert_eq!(resp.len(), 1, "一个 TOKEN 只能回一个 AUTH 包");
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY);
+    assert_eq!(msg(&resp[0]).data, b"KEY esp32s3@local\0");
 
     // 第三次 TOKEN：继续重签名，但公钥不再重复发
     let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x33; 20])).unwrap();
@@ -168,6 +165,39 @@ fn auth_is_two_step_signature_then_public_key() {
     assert_eq!(msg(&resp[0]).data[0], 0x33);
 
     assert_eq!(host.phase(), Phase::WaitCnxn);
+}
+
+#[test]
+fn replug_allows_public_key_again() {
+    // 回归「拔掉再插手机就不行」：新连接必须重新获得一次发公钥的机会，
+    // 否则 adbd 不会弹授权框，只能在 TOKEN 循环里空转。
+    let signer = FakeSigner;
+    let first = AdbHost::new(&signer, b"KEY", "id");
+    drop(first);
+    let mut host = AdbHost::new(&signer, b"KEY esp32s3@local", "id");
+    host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x11; 20])).unwrap();
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_RSAPUBLICKEY, "重插后公钥必须还能发出去");
+}
+
+#[test]
+fn timeout_pubkey_and_token_pubkey_are_mutually_exclusive() {
+    // 固件在 IN 超时时会调 pending_publickey() 补发公钥；此后收到 TOKEN
+    // 不能再走「发公钥」分支，否则同一个连接会弹两次授权框。
+    let signer = FakeSigner;
+    let mut host = AdbHost::new(&signer, b"KEY", "id");
+    host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x11; 20])).unwrap();
+    assert!(host.awaiting_second_token());
+
+    let pk = host.pending_publickey().expect("超时后应能补发公钥");
+    assert_eq!(msg(&pk).arg0, AUTH_RSAPUBLICKEY);
+    assert!(!host.awaiting_second_token());
+    assert!(host.pending_publickey().is_none(), "不能补发第二次");
+
+    let (resp, _) = host.feed(&pkt(A_AUTH, AUTH_TOKEN, 0, &[0x22; 20])).unwrap();
+    assert_eq!(resp.len(), 1);
+    assert_eq!(msg(&resp[0]).arg0, AUTH_SIGNATURE, "补发过公钥后只回签名");
 }
 
 #[test]

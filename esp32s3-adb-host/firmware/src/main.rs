@@ -235,6 +235,13 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         let hprt = usb_hprt();
         if hprt & 1 == 0 {
             root_initialized = false;
+            // 设备真的拔掉了：连地址 1 和它的 ep0 MPS 一起作废。
+            // 以前只把 root_initialized 置 false 而留着 root_mps，下次插入
+            // enumerate_adb() 会直接复用旧 MPS 分配控制管道；快速拔插导致
+            // conn=0 没被采样到时更是连 SET_ADDRESS 都跳过，读描述符必失败。
+            root_mps = None;
+            // 上一个 ADB 连接已经结束，释放公钥额度，重插后可重新弹授权框。
+            adb_wire::session::allow_reprompt_publickey();
             if was_connected {
                 println!("[usb] 设备已拔出，等待重新插入");
                 was_connected = false;
@@ -292,6 +299,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     let port = iface.hub_port;
                     let run_result = run(&alloc, iface, root_mps, &key).await;
                     bridge::set_ready(false);
+                    // run() 返回 = 这条 ADB 连接结束了（拔插 / 长时间无响应 /
+                    // 认证失败重枚举）。复位公钥标记，让下一次连接能重新发
+                    // RSAPUBLICKEY；否则重插后只会在 TOKEN 循环里空转。
+                    adb_wire::session::allow_reprompt_publickey();
                     match run_result {
                         Ok(()) => break,
                         Err(e) => println!("[adb] 会话结束：{}", e),
@@ -301,6 +312,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                     if !usb_root_active() {
                         println!("[usb] 设备已不在，回到等待状态");
                         root_initialized = false;
+                        root_mps = None;
                         break;
                     }
                     // 下游端口失效时重新拉起 hub 端口，再枚举一次
@@ -329,6 +341,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                         println!("[usb] 枚举失败期间设备已拔出");
                         was_connected = false;
                         root_initialized = false;
+                        root_mps = None;
                         break;
                     }
                     // 【关键】重新插上手机后，hub 的下游端口状态还是旧的
@@ -521,6 +534,11 @@ async fn run(
     // 已走过的循环轮数。用来给「认证一直不通过」设上限，
     // 否则手机不在时会无限空转，拔插永远感知不到。
     let mut auth_rounds: u32 = 0;
+    // 下游端口「疑似断开」连续次数。hub 端口复位、C_PORT_CONNECTION 变更位
+    // 或手机端 USB 角色重协商，都会让单次端口状态读到 conn=0 / control_in 失败；
+    // 单次就结束会话会让刚认证成功的连接立刻掉线，然后陷入重枚举循环。
+    // 连续 3 次（约 1.5s）确认才当作真拔出。
+    let mut disconnect_streak: u32 = 0;
 
     loop {
         // 【每轮循环开头查设备】
@@ -701,18 +719,26 @@ async fn run(
                             return Err("等命令期间设备被拔出");
                         }
                         // 根端口若是 Hub，手机拔掉时 HPRT.conn 仍为 1；直接查询
-                        // 下游端口，拔插后结束旧会话并进入重枚举。
+                        // 下游端口，连续多次确认断开才结束旧会话并进入重枚举。
                         if hub_port != 0 {
-                            match enumerate::hub_port_connected(
+                            let present = enumerate::hub_port_connected(
                                 alloc,
                                 hub_mps.ok_or("缺少 Hub 控制端点信息")?,
                                 hub_port,
                             )
                             .await
-                            {
-                                Ok(false) => return Err("Hub 下游手机已拔出"),
-                                Ok(true) => {}
-                                Err(e) => return Err(e),
+                            .unwrap_or(false);
+                            if present {
+                                disconnect_streak = 0;
+                            } else {
+                                disconnect_streak += 1;
+                                if disconnect_streak >= 3 {
+                                    println!(
+                                        "[usb] 下游端口连续 {} 次无连接，判定手机已拔出",
+                                        disconnect_streak
+                                    );
+                                    return Err("Hub 下游手机已拔出");
+                                }
                             }
                         }
                     }

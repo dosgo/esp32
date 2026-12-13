@@ -138,8 +138,11 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    合并成一个 transfer 时 adbd 会卡在等 payload。
 
 4. **认证是多轮的**：收到 TOKEN 就用它签名；验签失败设备回**新 TOKEN**，
-   必须用新 token **重新签名**（不能复用旧签名）。私钥用尽后才发
-   `A_AUTH(RSAPUBLICKEY)`，adbd 收到公钥才会弹授权框。
+   必须用新 token **重新签名**（不能复用旧签名）。**一个 TOKEN 只能回一个
+   AUTH 包**：要么 `A_AUTH(SIGNATURE)`，要么 `A_AUTH(RSAPUBLICKEY)`，两者互斥
+   （AOSP `client/auth.cpp` 的 `send_auth_response()` 是二选一）。同轮既发签名
+   又发公钥会让 adbd 把公钥当成对下一个 TOKEN 的应答，token/应答错位。
+   私钥用尽后才发公钥，adbd 收到公钥才会弹授权框。
    部分 ROM 验签失败后不主动发新 token，需要在超时后主动补发公钥。
 
 5. **`SET_CONFIGURATION` 后延时 ~100ms 再发第一个 IN**，否则必失败。
@@ -190,10 +193,15 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    ```
    换 key 后一定要**同时**重新导出 der 和 pub。
 
-2. **公钥只能在一次上电周期内发一次**。
+2. **公钥在一次连接内只能发一次，且必须随连接复位**。
    早期为了「别让用户错过弹窗」改成每几轮重发，结果手机屏幕**连环弹授权框**，
-   根本点不掉。现在用全局原子标记（`PUBKEY_SENT_GLOBAL`）限制一次；
-   需要重弹时用 `/reauth` + 拔插手机。
+   根本点不掉。现在用全局原子标记（`PUBKEY_SENT_GLOBAL`）让 `feed()` 与
+   超时补发的 `pending_publickey()` 共享额度，保证同一连接只弹一次；
+   `AdbHost::new()`（每次 `run()` 重新枚举）和主循环检测到连接结束时都会复位它。
+   曾经写成「整个上电周期只发一次」且从不清零，拔掉再插手机后 adbd 新建
+   transport、生成新 token，却再也收不到 `RSAPUBLICKEY`，只能卡在 TOKEN 循环
+   或等 1.2s 超时分支补发 —— 这就是「重新插手机就不行」的直接原因。
+   需要手动重弹时仍可用 `/reauth` + 拔插手机。
 
 3. **`for pkt in tx.drain(..)` 之后判断 `!tx.is_empty()` 恒为 false**。
    「发完 CNXN 等 100ms」这段延时因此从来没生效过，第一次 bulk IN 会撞上

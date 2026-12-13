@@ -13,16 +13,22 @@ use crate::*;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// 整个上电周期内是否已经发过公钥。
+/// **当前这一次 ADB 连接**（= 一个 AdbHost 实例）内是否已经发过公钥。
 ///
-/// **必须是全局的**：`run()` 每次重新枚举都会 new 一个 AdbHost，实例级的
-/// `publickey_sent` 会跟着重置。如果只用实例级标记，拔插一次就重发一次公钥，
-/// 手机屏幕就会再弹一次授权框 —— 用户体验很差，而且拔插几次能弹几次。
-/// 用全局标记保证「一次上电只弹一次」。
+/// 用全局标记是为了让 `pending_publickey()`（固件侧的超时补发路径）和
+/// `feed()` 共享同一份状态，避免两条路径各自发一次公钥导致连环弹窗。
+///
+/// 但它**不能跨连接存活**：拔掉再插手机会新建 transport、生成新的 20 字节
+/// token，手机若需要重新授权就必须能再发一次 RSAPUBLICKEY。以前这里写成
+/// 「整个上电周期只发一次」且从不清零，重插后正常发公钥的路径被永久堵死，
+/// 只剩 1.2s 超时分支能补发 —— 这就是「重新插手机就不行」的直接原因。
+/// 现在由 `AdbHost::new()`（每次 run() 重新枚举时调用）自动复位，
+/// 即语义改为「一次连接只弹一次」，对齐 AOSP `send_auth_response()` 的
+/// per-transport 私钥遍历。
 static PUBKEY_SENT_GLOBAL: AtomicBool = AtomicBool::new(false);
 
-/// 允许重新触发一次公钥发送（用户点了「取消」之后想再试时用）。
-/// Web 控制台可以调这个，然后重新插拔手机即可再弹一次窗。
+/// 允许下一次公钥发送（用户点了「取消」之后想再试时用）。
+/// Web 的 `/reauth` 和固件在 ADB 会话结束时都会调它，配合拔插手机再弹一次窗。
 pub fn allow_reprompt_publickey() {
     PUBKEY_SENT_GLOBAL.store(false, Ordering::Release);
 }
@@ -74,6 +80,9 @@ pub struct AdbHost<'a, S: TokenSigner> {
 
 impl<'a, S: TokenSigner> AdbHost<'a, S> {
     pub fn new(signer: &'a S, pubkey_blob: &[u8], service: &str) -> Self {
+        // 新会话 = 新 USB 连接 = 新 transport：公钥额度必须一起复位，
+        // 否则重插手机后再也发不出 RSAPUBLICKEY，手机不会弹授权框。
+        PUBKEY_SENT_GLOBAL.store(false, Ordering::Release);
         let mut pubkey_payload = Vec::with_capacity(pubkey_blob.len() + 1);
         pubkey_payload.extend_from_slice(pubkey_blob);
         pubkey_payload.push(0);
@@ -174,6 +183,9 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             return None;
         }
         self.publickey_sent = true;
+        // 和 feed() 共用同一份状态：超时补发过公钥后，后面的 TOKEN 不能再
+        // 走「发公钥」分支，否则同一个连接里会弹两次授权框。
+        PUBKEY_SENT_GLOBAL.store(true, Ordering::Release);
         Some(packet(
             A_AUTH,
             AUTH_RSAPUBLICKEY,
@@ -220,24 +232,21 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                     if data.len() != TOKEN_SIZE {
                         continue;
                     }
-                    // 每次收到 TOKEN 都用它重新签名。adbd 验的是「最近一次发出去的
-                    // token」，复用旧签名必然失败。
-                    let sig = self.signer.sign(&data)?;
-                    out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
-
-                    // 公钥**整个上电周期只发一次**。
+                    // 【协议要求：一个 TOKEN 只能回一个 AUTH 包】
                     //
-                    // AOSP 语义：私钥用尽后发一次 RSAPUBLICKEY，adbd 把它交给
-                    // framework 弹「允许 USB 调试」。用户不点就是拒绝了，
-                    // 主机不该反复重发 —— 那样手机屏幕会无限弹同一个窗口
-                    // （实测：每隔几轮补发一次，手机上弹窗连环出现，根本没法点）。
-                    //
-                    // 用全局标记而不是实例标记：`run()` 每次重新枚举都会新建
-                    // AdbHost，实例级标记会重置，导致拔插一次就重弹一次。
-                    if self.signature_sent
+                    // AOSP `client/auth.cpp` 的 send_auth_response()：
+                    //   - 还有可用私钥 -> 只回 AUTH_SIGNATURE
+                    //   - 私钥用尽     -> 只回 AUTH_RSAPUBLICKEY
+                    // 两者**互斥**。以前这里第二轮 TOKEN 同时 push 签名和公钥，
+                    // adbd 会把公钥当作对下一个 TOKEN 的响应，token/应答错位，
+                    // 且 failed_auth_attempts 白白多涨一轮。
+                    let send_pubkey = self.signature_sent
                         && !self.publickey_sent
-                        && !PUBKEY_SENT_GLOBAL.swap(true, Ordering::AcqRel)
-                    {
+                        && !PUBKEY_SENT_GLOBAL.swap(true, Ordering::AcqRel);
+
+                    if send_pubkey {
+                        // 这一轮只发公钥，不发签名。adbd 的 A_AUTH/RSAPUBLICKEY
+                        // 分支不依赖 token，收到就交给 framework 弹授权框。
                         self.publickey_sent = true;
                         self.pubkey_just_sent = true;
                         out.push(packet(
@@ -246,6 +255,11 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                             0,
                             &self.pubkey_payload,
                         ));
+                    } else {
+                        // 每次收到 TOKEN 都用它重新签名。adbd 验的是
+                        // 「最近一次发出去的 token」，复用旧签名必然失败。
+                        let sig = self.signer.sign(&data)?;
+                        out.push(packet(A_AUTH, AUTH_SIGNATURE, 0, &sig));
                     }
                     self.signature_sent = true;
                 }

@@ -38,6 +38,8 @@ const FEAT_C_PORT_CONNECTION: u8 = 16;
 const ST_CONNECTION: u32 = 1 << 0;
 const ST_ENABLE: u32 = 1 << 1;
 const ST_RESET: u32 = 1 << 4;
+/// 连接变更位（现在只用于注释/排障，判在不在不再看它）
+#[allow(dead_code)]
 const ST_C_CONNECTION: u32 = 1 << 16;
 /// 复位完成变更位（仅在注释中引用，留作参考）
 #[allow(dead_code)]
@@ -538,6 +540,13 @@ pub async fn revive_hub_port(
 
 /// 查询 Hub 下游端口当前是否仍有设备。根端口上的 Hub 不会随手机拔出而断开，
 /// 所以空闲等待命令时必须读端口状态，不能只看 DWC2 HPRT.conn。
+///
+/// **只按连接位判在不在**：端口状态字里的 ST_ENABLE / ST_RESET /
+/// ST_C_CONNECTION 是「端口正在复位 / 有未清变更位」的瞬态，不代表手机被拔走。
+/// 早期用 `(status & mask) == (CONNECTION | ENABLE)` 判，手机端 USB 角色
+/// 短暂重协商或 hub 端口挂起一个变更位，就会被误判成拔出，run() 立刻结束
+/// 会话并重枚举 —— 实测现象是「认证刚完成、跑了几条命令就掉线，
+/// 之后一直刷 Hub 下游未检测到设备」。真正的拔出要用连续多次 conn=0 去抖。
 pub async fn hub_port_connected(
     alloc: &impl UsbHostAllocator<'static>,
     hub_mps: u16,
@@ -550,6 +559,5 @@ pub async fn hub_port_connected(
     let n = pipe.control_in(&get_port_status(port), &mut st)
         .await
         .map_err(|_| "读取 hub 端口状态失败")?;
-    let mask = ST_CONNECTION | ST_ENABLE | ST_RESET | ST_C_CONNECTION;
-    Ok(n == st.len() && u32::from_le_bytes(st) & mask == (ST_CONNECTION | ST_ENABLE))
+    Ok(n == st.len() && u32::from_le_bytes(st) & ST_CONNECTION != 0)
 }
