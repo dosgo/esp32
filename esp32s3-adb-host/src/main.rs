@@ -30,6 +30,7 @@ mod adbkey;
 mod bridge;
 mod enumerate;
 mod hotspot;
+mod wifi_cfg;
 mod net;
 mod usb_host;
 mod web;
@@ -67,10 +68,8 @@ macro_rules! mk_static {
 // ---------------------------------------------------------------------------
 // 要改的只有这几项
 // ---------------------------------------------------------------------------
-/// 板子起的 WiFi 热点名
-const WIFI_SSID: &str = "adb-host";
-/// 热点密码（至少 8 位，WPA2）
-const WIFI_PASS: &str = "12345678";
+// 热点名 / 默认密码在 `wifi_cfg` 里（SSID / DEFAULT_PASS），密码可在 Web 上改。
+
 /// 认证通过后先跑一条命令，顺便验证链路（留空则跳过）
 const BOOT_COMMAND: &str = "getprop ro.product.model";
 
@@ -141,9 +140,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // ---------- WiFi AP + 网络栈 ----------
     // USB OTG 用 GPIO19/20，WiFi 走射频，两者不冲突。
+    // 密码从 wifi_cfg 取（出厂默认值，之后可在 Web 上改）。
+    wifi_cfg::init_default();
+    let mut boot_pass: wifi_cfg::Pass = wifi_cfg::Pass::new();
+    wifi_cfg::current_into(&mut boot_pass);
+
     let ap_config = AccessPointConfig::default()
-        .with_ssid(alloc::string::String::from(WIFI_SSID))
-        .with_password(alloc::string::String::from(WIFI_PASS))
+        .with_ssid(alloc::string::String::from(wifi_cfg::SSID))
+        .with_password(alloc::string::String::from(boot_pass.as_str()))
         .with_channel(6)
         .with_auth_method(AuthenticationMethod::Wpa2Personal)
         .with_max_connections(4);
@@ -176,7 +180,12 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         seed,
     );
 
-    println!("[wifi] AP 已启动: SSID={} 密码={}", WIFI_SSID, WIFI_PASS);
+    println!(
+        "[wifi] AP 已启动: SSID={} 密码={} 字节（可在 http://{} 上修改）",
+        wifi_cfg::SSID,
+        boot_pass.len(),
+        net::GW_IP
+    );
     println!("[wifi] 浏览器打开 http://{}", net::GW_IP);
 
     // 打开 AP 相关事件，这样串口能看到「有没有设备连上来」，
@@ -462,11 +471,36 @@ async fn net_monitor_task(stack: Stack<'static>) {
 }
 
 /// WiFi controller 必须一直被持有，drop 掉会让射频停掉、AP 静默消失。
-/// 这个任务什么都不做，只负责把它钉住。
+///
+/// 同时承担「运行时改热点密码」的职责：`wifi_cfg::APPLY_CH` 收到新密码就
+/// 用 `set_config` 重启 AP。controller 只有这一个持有者，所以改配置只能在这里做。
 #[embassy_executor::task]
-async fn wifi_hold_task(_controller: esp_radio::wifi::WifiController<'static>) {
+async fn wifi_hold_task(mut controller: esp_radio::wifi::WifiController<'static>) {
     loop {
-        Timer::after(Duration::from_secs(3600)).await;
+        // 同时等「新密码」和「一小时兜底」，后者只是为了不让循环空转失去意义
+        let pass = match embassy_time::with_timeout(
+            Duration::from_secs(3600),
+            wifi_cfg::APPLY_CH.receive(),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+
+        let ap = AccessPointConfig::default()
+            .with_ssid(alloc::string::String::from(wifi_cfg::SSID))
+            .with_password(alloc::string::String::from(pass.as_str()))
+            .with_channel(6)
+            .with_auth_method(AuthenticationMethod::Wpa2Personal)
+            .with_max_connections(4);
+        let cfg = WifiConfig::AccessPoint(ap);
+
+        println!("[wifi] 应用新密码，重启 AP…");
+        match controller.set_config(&cfg) {
+            Ok(()) => println!("[wifi] AP 已用新密码重启，客户端需重新连接"),
+            Err(e) => println!("[wifi] 应用新密码失败：{:?}", e),
+        }
     }
 }
 

@@ -79,6 +79,20 @@
   </div>
 </div>
 
+<div class="panel" style="margin-bottom:12px">
+  <div class="row" style="align-items:center">
+    <strong style="font-size:13px">板子热点</strong>
+    <span class="stat" id="wpinfo">…</span>
+    <span style="flex:1"></span>
+    <input type="password" id="wppass" placeholder="新密码（8-63 位）" autocomplete="new-password"
+           style="flex:1;max-width:240px">
+    <button id="wpsave">修改密码</button>
+  </div>
+  <div class="hint" style="margin-top:8px">
+    改完热点会立刻重启，手机需要用新密码重连。开机后恢复默认密码，需重新设置。
+  </div>
+</div>
+
 <div class="panel">
   <div class="row">
     <input type="text" id="cmd" placeholder="输入 shell 命令，回车执行"
@@ -284,6 +298,39 @@ $('hsopen').onclick = () => hsRun(HS_CALL);
 
 hsStatus();
 setInterval(hsStatus, 10000);
+
+// ---------- 板子热点密码 ----------
+async function wpRefresh(){
+  try{
+    const j = await (await fetch('/wifipass', {cache:'no-store'})).json();
+    $('wpinfo').textContent = `${j.ssid} · ${j.len} 位`
+      + (j.is_default ? '（默认密码，建议修改）' : '（已自定义）');
+  }catch(e){
+    $('wpinfo').textContent = '读取失败';
+  }
+}
+
+$('wpsave').onclick = async () => {
+  const p = $('wppass').value;
+  if (p.length < 8){ line('密码至少 8 位', 'e'); return; }
+  if (p.length > 63){ line('密码最长 63 位', 'e'); return; }
+  if (!/^[\x21-\x7e]+$/.test(p) || /['"\\]/.test(p)){
+    line('只能用英文、数字和常见符号（不含引号反斜杠）', 'e'); return;
+  }
+  try{
+    const r = await fetch('/wifipass', {method:'POST', body:p});
+    const t = await r.text();
+    if (!r.ok){ line('修改失败：' + t, 'e'); return; }
+    line(t, 'd');
+    line('热点正在重启，本次页面请求完成后请用新密码重连。', 'd');
+    $('wppass').value = '';
+    wpRefresh();
+  }catch(e){
+    line('请求失败：' + e.message, 'e');
+  }
+};
+
+wpRefresh();
 
 hsPoll();
 setInterval(hsPoll, 5000);

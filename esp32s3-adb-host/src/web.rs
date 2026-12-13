@@ -19,6 +19,7 @@ use heapless::String;
 use crate::adb_wire;
 use crate::bridge;
 use crate::hotspot;
+use crate::wifi_cfg;
 
 #[embassy_executor::task]
 pub async fn web_task(stack: Stack<'static>) {
@@ -99,6 +100,45 @@ async fn serve(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
         ("GET", "/hotspot") => {
             let body = hotspot_json();
             send(sock, "200 OK", "application/json", body.as_bytes()).await
+        }
+        ("GET", "/wifipass") => {
+            let body = wifipass_json();
+            send(sock, "200 OK", "application/json", body.as_bytes()).await
+        }
+        ("POST", "/wifipass") => {
+            // body 里直接放新密码（前端用 text/plain，省掉表单解析）。
+            // 密码明文只在板子内存里，不回显给前端。
+            let mut body: String<128> = String::new();
+            let already = (n - head_end).min(content_len);
+            if already > 0 {
+                let s = core::str::from_utf8(&head[head_end..head_end + already]).unwrap_or("");
+                let _ = body.push_str(s);
+            }
+            let mut got = already;
+            let mut extra = [0u8; 64];
+            while got < content_len {
+                let want = (content_len - got).min(extra.len());
+                let r = sock.read(&mut extra[..want]).await.map_err(|_| ())?;
+                if r == 0 {
+                    break;
+                }
+                let s = core::str::from_utf8(&extra[..r]).unwrap_or("");
+                let _ = body.push_str(s);
+                got += r;
+            }
+            let pass = body.as_str().trim();
+            if let Err(e) = wifi_cfg::validate(pass) {
+                return send(sock, "400 Bad Request", "text/plain; charset=utf-8", e.as_bytes())
+                    .await;
+            }
+            wifi_cfg::request_apply(pass);
+            send(
+                sock,
+                "200 OK",
+                "text/plain; charset=utf-8",
+                "已更新，热点正在重启，请用新密码重连。".as_bytes(),
+            )
+            .await
         }
         ("POST", path) if path.starts_with("/hotspot") => {
             // 支持的参数：
@@ -195,6 +235,23 @@ fn grab_param(path: &str, key: &str) -> Option<String<80>> {
     let mut out: String<80> = String::new();
     out.push_str(&rest[..end]).ok()?;
     Some(out)
+}
+
+/// 热点密码状态。**不回传密码本身**，只给长度和是否仍是默认值，
+/// 避免任何人在局域网里抓到明文密码。
+fn wifipass_json() -> String<160> {
+    let mut pass: wifi_cfg::Pass = wifi_cfg::Pass::new();
+    wifi_cfg::current_into(&mut pass);
+    let mut s: String<160> = String::new();
+    let _ = write!(
+        s,
+        "{{\"ssid\":\"{}\",\"len\":{},\"is_default\":{},\"default\":\"{}\"}}",
+        wifi_cfg::SSID,
+        pass.len(),
+        !wifi_cfg::CHANGED.load(core::sync::atomic::Ordering::Relaxed),
+        wifi_cfg::DEFAULT_PASS
+    );
+    s
 }
 
 fn status_json() -> String<128> {
