@@ -1,5 +1,3 @@
-#![no_std]
-
 //! ADB wire protocol codec.
 //!
 //! Wire layout comes from AOSP `system/core/adb/adb.h`:
@@ -159,7 +157,5 @@ pub fn decode(buf: &[u8]) -> Result<(Message<'_>, usize), WireError> {
         total,
     ))
 }
-
-extern crate alloc;
 
 pub mod session;

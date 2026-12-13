@@ -13,8 +13,6 @@ resolver = "2"
 # GPIO19/20 with USB OTG and disappears in host mode.
 
 [dependencies]
-adb-wire = { path = "../adb-wire" }
-
 critical-section = "1.2.0"
 embassy-executor = { version = "0.10.0", features = ["executor-thread"] }
 embassy-futures = "0.1.2"

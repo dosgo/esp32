@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+mod adb_wire;
 mod adbkey;
 mod bridge;
 mod enumerate;

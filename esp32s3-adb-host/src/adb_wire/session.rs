@@ -1,7 +1,6 @@
 //! ADB host 会话状态机：CNXN -> AUTH -> OPEN shell: -> WRTE/OKAY -> CLSE
 //!
-//! 平台无关（只依赖报文编解码 + alloc），USB 收发由固件负责。
-//! 放在协议层是为了能在 PC 上跑完整的握手模拟测试。
+//! 只依赖报文编解码 + alloc，USB 收发由 main.rs 负责，与硬件无关。
 //!
 //! 认证：adbd 发 `A_AUTH(TOKEN, 20 bytes)`，host 用 RSA 私钥签名后回
 //! `A_AUTH(SIGNATURE)`，并**紧接着**回 `A_AUTH(RSAPUBLICKEY)`。这与 AOSP
@@ -9,7 +8,7 @@
 //! 时用它弹出「允许 USB 调试吗」。若用户还没点，device 会再发一个 TOKEN，
 //! 本状态机会再回一轮，直到收到 CNXN。
 
-use crate::*;
+use super::*;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -51,8 +50,6 @@ pub enum Phase {
     Receiving,
     /// 上一条命令已结束，可以发下一条 OPEN
     Idle,
-    /// 旧语义（已废弃，仅供测试兼容）：会话终结
-    Done,
 }
 
 pub struct AdbHost<'a, S: TokenSigner> {
@@ -74,8 +71,6 @@ pub struct AdbHost<'a, S: TokenSigner> {
     signature_sent: bool,
     /// 是否已把 RSAPUBLICKEY 发出去（避免重复弹窗）。
     publickey_sent: bool,
-    /// 本轮 feed 刚发过公钥。
-    pubkey_just_sent: bool,
 }
 
 impl<'a, S: TokenSigner> AdbHost<'a, S> {
@@ -98,7 +93,6 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
             shell_out: Vec::new(),
             signature_sent: false,
             publickey_sent: false,
-            pubkey_just_sent: false,
         }
     }
 
@@ -164,11 +158,6 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         packet(A_CNXN, A_VERSION, MAX_PAYLOAD as u32, HOST_BANNER)
     }
 
-    /// 本轮 feed 是否刚把公钥发出去（供固件判断要不要补发 CNXN 试探）。
-    pub fn just_sent_publickey(&self) -> bool {
-        self.pubkey_just_sent
-    }
-
     /// 当前是否已发过签名、正在等手机回新 token。
     /// 若手机不回，固件侧要主动调 `pending_publickey()` 补发公钥
     /// （等价于 AOSP「私钥都用完了，发公钥」的语义）。
@@ -203,7 +192,6 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
         self.rx.extend_from_slice(bytes);
         let mut out = Vec::new();
         let mut finished = None;
-        self.pubkey_just_sent = false;
 
         loop {
             let parsed = match decode(&self.rx) {
@@ -248,7 +236,6 @@ impl<'a, S: TokenSigner> AdbHost<'a, S> {
                         // 这一轮只发公钥，不发签名。adbd 的 A_AUTH/RSAPUBLICKEY
                         // 分支不依赖 token，收到就交给 framework 弹授权框。
                         self.publickey_sent = true;
-                        self.pubkey_just_sent = true;
                         out.push(packet(
                             A_AUTH,
                             AUTH_RSAPUBLICKEY,

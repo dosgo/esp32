@@ -16,6 +16,7 @@ use embassy_time::Duration;
 use embedded_io_async::Write;
 use heapless::String;
 
+use crate::adb_wire;
 use crate::bridge;
 
 #[embassy_executor::task]

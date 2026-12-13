@@ -41,22 +41,22 @@
 ## 结构
 
 ```
-adb-wire/     纯 no_std 协议层（可在 PC 上跑单测）
-  src/lib.rs      报文编解码、AOSP 常量、checksum/magic
-  src/session.rs  host 侧状态机：CNXN → AUTH → OPEN → WRTE → CLSE
-                  支持一条连接上连续执行多条命令（set_service/open_service）
-  tests/          17 个测试：报文布局、完整握手、连续命令、内嵌私钥验签
+src/adb_wire.rs     ADB 报文编解码、AOSP 常量、checksum/magic（纯逻辑，与硬件无关）
+src/adb_wire/session.rs
+                   host 侧认证/命令状态机：CNXN → AUTH → OPEN → WRTE → CLSE
+                   支持一条连接上连续执行多条命令（set_service/open_service）
 
-firmware/     ESP32-S3 固件（no_std / esp-hal + embassy）
-  src/main.rs      主流程、ADB 包收发、认证状态推进、WiFi 初始化
-  src/enumerate.rs USB 枚举 + 描述符解析 + **USB Hub 端口遍历**
-  src/usb_host.rs  OTG Host 模式初始化（DWC2 寄存器 / 角色信号）
-  src/adbkey.rs    RSA-2048 / SHA-1 PKCS#1 v1.5 签名
-  src/net.rs       WiFi AP + DHCP 服务器
-  src/web.rs       手写 HTTP/1.1 服务（/ /status /adb）
-  src/bridge.rs    Web ↔ ADB 的命令/结果队列
-  src/index.html   控制台页面（内嵌进固件）
-  keys/            专用 adb 密钥（私钥不入库，仅提交公钥）
+src/main.rs        主流程、ADB 包收发、认证状态推进、WiFi 初始化
+src/enumerate.rs   USB 枚举 + 描述符解析 + **USB Hub 端口遍历**
+src/usb_host.rs    OTG Host 模式初始化（DWC2 寄存器 / 角色信号）
+src/adbkey.rs      RSA-2048 / SHA-1 PKCS#1 v1.5 签名
+src/net.rs         WiFi AP + DHCP 服务器
+src/web.rs         手写 HTTP/1.1 服务（/ /status /adb）
+src/bridge.rs      Web ↔ ADB 的命令/结果队列
+src/index.html     控制台页面（内嵌进固件）
+keys/              专用 adb 密钥（私钥不入库，仅提交公钥）
+tools/gen_key.py   生成密钥并把 PEM 转成固件内嵌的 DER
+Cargo.toml         单 crate：ESP32-S3 固件 + 内置 adb_wire 协议模块
 ```
 
 ## Web 接口
@@ -91,17 +91,13 @@ id 完全匹配时才读走，彻底消除错位。
 
 ```powershell
 $env:PATH = "D:\esp32\toolchain\espressif\idf-tools\tools\xtensa-esp-elf\esp-14.2.0_20241119\xtensa-esp-elf\bin;$env:PATH"
-cd firmware
+cd esp32s3-adb-host
 cargo build --release
 espflash flash --port COM6 --chip esp32s3 target/xtensa-esp32s3-none-elf/release/esp32s3-adb-host
 ```
 
-协议层测试（不需要硬件）：
-
-```powershell
-cd adb-wire
-cargo test
-```
+> 整个项目是**一个 crate**：协议层是 `src/adb_wire` 模块，随固件一起编译，
+> 没有独立的库和单元测试。改协议逻辑只能靠编译 + 烧录看串口验证。
 
 > `Cargo.lock` 是锁定的，不要删也不要随手 `cargo update`：
 > 新版 `esp-rom-sys` 要求 rustc 1.100，而当前 `esp` 工具链是 1.97。
@@ -111,11 +107,11 @@ cargo test
 生成专用密钥（**不要**复用 PC 的 `~/.android/adbkey`）：
 
 ```powershell
-adb keygen firmware/keys/adbkey
-python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
+adb keygen keys/adbkey
+python tools/gen_key.py    # PEM -> DER，并从私钥派生 adbkey.pub
 ```
 
-`firmware/keys/adbkey` 与 `adbkey.der` 已在 `.gitignore` 中排除。
+`keys/adbkey` 与 `keys/adbkey.der` 已在 `.gitignore` 中排除。
 
 首次连接手机上会弹「允许 USB 调试吗」，点允许后
 `/data/misc/adb/adb_keys` 会记住这把 key，之后自动免弹窗。
@@ -199,11 +195,10 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    自检方法：从私钥重新派生公钥，覆盖写 `adbkey.pub`（保留 ` user@host` 注释），
    再校验 blob 是 524 字节、首字段 `len_words=64`、`e=65537`：
    ```bash
-   adb pubkey firmware/keys/adbkey   # "<base64 blob> <user@host>"
+   adb pubkey keys/adbkey   # "<base64 blob> <user@host>"
    ```
-   `tools/gen_key.py` 已经自动做这件事；`adb-wire/tests/keycheck.rs` 的
-   `embedded_pubkey_matches_private_key_and_is_standard_adb_blob` 会解析
-   `adbkey.pub` 的 n 并与 `adbkey.der` 私钥的 n 逐字节比对，防止再次不同步。
+   `tools/gen_key.py` 已经自动做这件事（派生后 assert `len_words=64`、
+   `e=65537`，并在 diff 里直接看出 pub 与 der 是否同源）。
    换 key 后一定要**同时**重新导出 der 和 pub，并在手机上
    「撤销 USB 调试授权」一次（旧的公钥还留在 `adb_keys` 里）。
 

@@ -9,6 +9,7 @@
 //! bInterfaceProtocol=0x01，下挂一对 bulk IN/OUT 端点。
 
 use alloc::vec::Vec;
+use crate::adb_wire;
 use embassy_time::{Duration, Timer};
 use embassy_usb_driver::{
     host::{pipe, UsbHostAllocator, UsbPipe},
