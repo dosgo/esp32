@@ -137,7 +137,16 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
 3. **USB 必须分两段写**：先 24 字节 `amessage` 头，再 payload。
    合并成一个 transfer 时 adbd 会卡在等 payload。
 
-4. **认证是多轮的**：收到 TOKEN 就用它签名；验签失败设备回**新 TOKEN**，
+4. **ADB 把 20 字节 TOKEN 直接当 SHA-1 digest，不能再哈希一次**。
+   AOSP host 是 `RSA_sign(NID_sha1, token, 20, sig, &len, key)`，adbd 是
+   `RSA_verify(NID_sha1, token, 20, sig, 256, rsa)` —— 这两个 API 收到的
+   是**已算好的摘要**，只套 DigestInfo 前缀 + PKCS#1 v1.5 填充。
+   所以 `adbkey.rs` 必须用 `PrehashSigner::sign_prehash(token)`，
+   不能用 `Signer::sign(token)`（后者会先 SHA1(token) 再签）。
+   错用 `sign()` 时本地自签自验能过、openssl 验签也 OK，但 adbd 永远验不过，
+   表现就是**每次插拔都要点「允许 USB 调试」**。
+
+5. **认证是多轮的**：收到 TOKEN 就用它签名；验签失败设备回**新 TOKEN**，
    必须用新 token **重新签名**（不能复用旧签名）。**一个 TOKEN 只能回一个
    AUTH 包**：要么 `A_AUTH(SIGNATURE)`，要么 `A_AUTH(RSAPUBLICKEY)`，两者互斥
    （AOSP `client/auth.cpp` 的 `send_auth_response()` 是二选一）。同轮既发签名
@@ -145,15 +154,15 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    私钥用尽后才发公钥，adbd 收到公钥才会弹授权框。
    部分 ROM 验签失败后不主动发新 token，需要在超时后主动补发公钥。
 
-5. **`SET_CONFIGURATION` 后延时 ~100ms 再发第一个 IN**，否则必失败。
+6. **`SET_CONFIGURATION` 后延时 ~100ms 再发第一个 IN**，否则必失败。
 
-6. **不要用 `with_timeout` 取消 `request_in`**：中途取消会把 DWC2 通道留在
+7. **不要用 `with_timeout` 取消 `request_in`**：中途取消会把 DWC2 通道留在
    半完成状态，后续 IN 全是 `BadResponse`；必须 drop 通道并重建。
 
-7. **CNXN 的 `A_VERSION` 用 `0x01000001`**（skip checksum）、
+8. **CNXN 的 `A_VERSION` 用 `0x01000001`**（skip checksum）、
    `arg1` 用 1MB，对齐 PC adb 与 Go libadb。
 
-8. **hub 枚举**：复位后必须等 `PORT_ENABLE=1 && PORT_RESET=0`，
+9. **hub 枚举**：复位后必须等 `PORT_ENABLE=1 && PORT_RESET=0`，
    清 `C_PORT_RESET` / `C_PORT_CONNECTION` 变更位并回读确认，
    再留 150ms 给下游设备恢复。
 
@@ -187,11 +196,16 @@ python firmware/tools/gen_key.py    # PEM -> DER，固件内嵌 DER
    现象是**手机疯狂回 TOKEN、我们疯狂回签名，永远认证不过**（日志里
    AUTH 循环几十上百次），而且因为手机收到过公钥，看起来像「授权没点」，
    极易误判成手机问题。
-   自检方法：两个文件的 modulus md5 必须一致
+   自检方法：从私钥重新派生公钥，覆盖写 `adbkey.pub`（保留 ` user@host` 注释），
+   再校验 blob 是 524 字节、首字段 `len_words=64`、`e=65537`：
    ```bash
-   openssl rsa -in adbkey -noout -modulus | md5sum
+   adb pubkey firmware/keys/adbkey   # "<base64 blob> <user@host>"
    ```
-   换 key 后一定要**同时**重新导出 der 和 pub。
+   `tools/gen_key.py` 已经自动做这件事；`adb-wire/tests/keycheck.rs` 的
+   `embedded_pubkey_matches_private_key_and_is_standard_adb_blob` 会解析
+   `adbkey.pub` 的 n 并与 `adbkey.der` 私钥的 n 逐字节比对，防止再次不同步。
+   换 key 后一定要**同时**重新导出 der 和 pub，并在手机上
+   「撤销 USB 调试授权」一次（旧的公钥还留在 `adb_keys` 里）。
 
 2. **公钥在一次连接内只能发一次，且必须随连接复位**。
    早期为了「别让用户错过弹窗」改成每几轮重发，结果手机屏幕**连环弹授权框**，
