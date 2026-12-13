@@ -46,7 +46,7 @@ use embassy_usb_synopsys_otg::host::OtgHost;
 use esp_backtrace as _;
 use esp_bootloader_esp_idf::esp_app_desc;
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
@@ -72,6 +72,11 @@ macro_rules! mk_static {
 
 /// 认证通过后先跑一条命令，顺便验证链路（留空则跳过）
 const BOOT_COMMAND: &str = "getprop ro.product.model";
+
+/// NVS 分区参数，与分区表里的 `nvs` 段一致：
+/// `[wifi] boot:  0 nvs WiFi data 01 02 00009000 00006000`
+const NVS_OFFSET: usize = 0x9000;
+const NVS_SIZE: usize = 0x6000;
 
 /// true = 用 GPIO4 驱动 P-MOS 开 VBUS；false = 外部 5V 常供（推荐）
 const VBUS_SWITCHED: bool = false;
@@ -140,9 +145,46 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // ---------- WiFi AP + 网络栈 ----------
     // USB OTG 用 GPIO19/20，WiFi 走射频，两者不冲突。
-    // 密码从 wifi_cfg 取（出厂默认值，之后可在 Web 上改）。
-    wifi_cfg::init_default();
+
+    // 热点密码持久化在 NVS 里（分区表里 nvs 段，偏移 0x9000 / 24KB）。
+    // 读出来才能拿它启动 AP，所以必须在 `esp_radio::wifi::new()` 之前完成。
+    //
+    // 恢复出厂：开机时按住 BOOT 键（GPIO0）约 3 秒，清掉 NVS 里的密码。
+    // RST 键只是硬件复位、与其他上电无法区分，所以用 BOOT 键做长按检测。
     let mut boot_pass: wifi_cfg::Pass = wifi_cfg::Pass::new();
+    {
+        let mut nvs = match esp_nvs::Nvs::new(
+            NVS_OFFSET,
+            NVS_SIZE,
+            esp_storage::FlashStorage::new(peripherals.FLASH),
+        ) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                println!("[wifi] NVS 打开失败（{:?}），本次用默认密码", e);
+                None
+            }
+        };
+
+        // BOOT 键按住不放 -> 恢复出厂密码
+        let boot_btn = Input::new(peripherals.GPIO0, InputConfig::default().with_pull(Pull::Up));
+        if boot_btn.is_low() {
+            println!("[wifi] 检测到 BOOT 键按下，等 3 秒确认是否恢复出厂…");
+            Timer::after(Duration::from_secs(3)).await;
+            if boot_btn.is_low() {
+                println!("[wifi] BOOT 键仍按着 -> 清除 NVS 密码，恢复出厂值");
+                if let Some(n) = nvs.as_mut() {
+                    wifi_cfg::erase_in_nvs(n);
+                }
+            } else {
+                println!("[wifi] 已松开，按正常启动");
+            }
+        }
+
+        match nvs {
+            Some(n) => wifi_cfg::install(n),
+            None => wifi_cfg::load_default(),
+        }
+    }
     wifi_cfg::current_into(&mut boot_pass);
 
     let ap_config = AccessPointConfig::default()

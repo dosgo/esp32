@@ -40,6 +40,9 @@ heapless = "0.9.3"
 esp-println = { version = "0.17.0", default-features = false, features = ["esp32s3", "uart"] }
 esp-radio = { version = "0.18.0", features = ["esp32s3", "wifi", "unstable"] }
 esp-rtos = { version = "0.3.0", features = ["esp32s3", "embassy", "esp-radio"] }
+# 热点密码持久化。固定小版本，避免拉入要求 rustc 1.100 的新版 esp 依赖。
+esp-nvs = { version = "=0.6.3", features = ["esp32s3"] }
+esp-storage = { version = "=0.9.0", features = ["esp32s3"] }
 static_cell = "2.1.1"
 
 # RSA-2048 / SHA-1 PKCS#1 v1.5 signing of the adbd AUTH token.

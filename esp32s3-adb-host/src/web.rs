@@ -22,12 +22,25 @@ use crate::hotspot;
 use crate::wifi_cfg;
 
 #[embassy_executor::task]
+/// HTTP 服务入口：单 TcpSocket 串行 accept。
+///
+/// 试过开并发 worker（各绑 80 端口）来消除「页面并发请求排队超时」，
+/// 但板子撑不住：3 个 worker 时链接直接报
+/// `stack.x cannot move location counter backwards`（内部 RAM 不够放
+/// 多套 rx/tx 缓冲）；2 个时又因为 `StackResources<6>` 槽位紧、
+/// 多 socket 抢同一端口，页面反而完全打不开。
+///
+/// 所以回到单 socket，并发问题从前端解决：页面只发一个 `/hotspot`，
+/// 密码、热点状态、检测原始输出全放在这一个响应里。
 pub async fn web_task(stack: Stack<'static>) {
+    // 缓冲只在循环外取一次：`StaticCell::init` 只能调用一次，
+    // 放进 loop 里第二轮就会 panic（static_cell: already initialized）。
+    // socket 复用同一块缓冲 —— abort() 之后重新 new 即可，不必再要一份。
     let rx = mk_rx();
     let tx = mk_tx();
     loop {
         let mut sock = TcpSocket::new(stack, rx, tx);
-        sock.set_timeout(Some(Duration::from_secs(30)));
+        sock.set_timeout(Some(Duration::from_secs(10)));
         if sock.accept(80).await.is_ok() {
             let _ = serve(&mut sock).await;
         }
@@ -237,19 +250,20 @@ fn grab_param(path: &str, key: &str) -> Option<String<80>> {
     Some(out)
 }
 
-/// 热点密码状态。**不回传密码本身**，只给长度和是否仍是默认值，
-/// 避免任何人在局域网里抓到明文密码。
-fn wifipass_json() -> String<160> {
+/// 热点密码状态。按用户要求**直接回传当前密码明文**，
+/// 方便在任何设备上查看后手动连接（页面自己内网使用，权衡后接受）。
+/// 同时给出长度和是否仍为默认值。
+fn wifipass_json() -> String<1024> {
     let mut pass: wifi_cfg::Pass = wifi_cfg::Pass::new();
     wifi_cfg::current_into(&mut pass);
-    let mut s: String<160> = String::new();
+    let mut s: String<1024> = String::new();
+    let _ = write!(s, "{{\"ssid\":\"{}\",\"pass\":\"", wifi_cfg::SSID);
+    push_json_escaped_msg(&mut s, pass.as_str());
     let _ = write!(
         s,
-        "{{\"ssid\":\"{}\",\"len\":{},\"is_default\":{},\"default\":\"{}\"}}",
-        wifi_cfg::SSID,
+        "\",\"len\":{},\"is_default\":{}}}",
         pass.len(),
-        !wifi_cfg::CHANGED.load(core::sync::atomic::Ordering::Relaxed),
-        wifi_cfg::DEFAULT_PASS
+        !wifi_cfg::CHANGED.load(core::sync::atomic::Ordering::Relaxed)
     );
     s
 }
@@ -267,23 +281,34 @@ fn status_json() -> String<128> {
 }
 
 /// 热点状态。`on`=是否已开，`auto`=未开时是否自动打开通话界面，
-/// `state`=最近动作，`fixed`=自动触发次数，`msg`=简短说明。
-fn hotspot_json() -> String<640> {
+/// `state`=最近动作，`fixed`=自动触发次数，`msg`=简短说明，
+/// `ssid`/`pass`=板子自己的热点名与当前密码（给页面直接显示）。
+///
+/// 密码合进这个响应，而不是单独开一个 `/wifipass` 请求：web_task 是单任务
+/// 串行 accept，页面同时发 /status、/hotspot、/wifipass 三个请求时后到的
+/// 容易超时，页面上就会显示「读取失败」。
+fn hotspot_json() -> String<1024> {
     use core::sync::atomic::Ordering::Relaxed;
-    let mut s: String<640> = String::new();
+    let mut s: String<1024> = String::new();
     let mut msg: String<192> = String::new();
     let mut raw: String<256> = String::new();
+    let mut pass: wifi_cfg::Pass = wifi_cfg::Pass::new();
     hotspot::last_message_into(&mut msg);
     hotspot::last_raw_into(&mut raw);
+    wifi_cfg::current_into(&mut pass);
     let _ = write!(
         s,
-        "{{\"on\":{},\"auto\":{},\"state\":{},\"fixed\":{},\"checks\":{},\"msg\":\"",
+        "{{\"on\":{},\"auto\":{},\"state\":{},\"fixed\":{},\"checks\":{},\
+         \"ssid\":\"{}\",\"pass\":\"",
         hotspot::HOTSPOT_ON.load(Relaxed),
         hotspot::HOTSPOT_AUTO.load(Relaxed),
         hotspot::HOTSPOT_STATE.load(Relaxed),
         hotspot::HOTSPOT_FIXED.load(Relaxed),
         hotspot::HOTSPOT_CHECKS.load(Relaxed),
+        wifi_cfg::SSID,
     );
+    push_json_escaped_msg(&mut s, pass.as_str());
+    let _ = s.push_str("\",\"msg\":\"");
     push_json_escaped_msg(&mut s, msg.as_str());
     let _ = s.push_str("\",\"raw\":\"");
     push_json_escaped_msg(&mut s, raw.as_str());
@@ -292,7 +317,7 @@ fn hotspot_json() -> String<640> {
 }
 
 /// 给 hotspot_json 用的转义（长度受限，与结果输出分开）。
-fn push_json_escaped_msg(out: &mut String<640>, s: &str) {
+fn push_json_escaped_msg(out: &mut String<1024>, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => {
